@@ -20,7 +20,7 @@ export function AppShell({ children }: AppShellProps) {
 
   return (
     <>
-      <Header />
+      {!isMagazineViewerRoute && <Header />}
       {children}
       {!isMagazineViewerRoute && <Footer />}
     </>

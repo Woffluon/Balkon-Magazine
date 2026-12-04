@@ -17,8 +17,13 @@ export interface FileWithName {
  * @returns The first number found in the filename, or 0 if none found
  */
 export function extractNumberFromFilename(filename: string): number {
-  const match = filename.match(/\d+/)
-  return match ? parseInt(match[0], 10) : 0
+  const baseName = filename.split(/[\\/]/).pop() ?? filename
+  const extMatch = baseName.match(/\d+(?=\.[^.]+$)/)
+  if (extMatch) {
+    return parseInt(extMatch[0], 10)
+  }
+  const allMatches = baseName.match(/\d+/g)
+  return allMatches ? parseInt(allMatches[allMatches.length - 1], 10) : 0
 }
 
 /**

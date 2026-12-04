@@ -263,7 +263,7 @@ export const PathValidators = {
     if (!TypeGuards.isNonEmptyString(path)) return false
     
     // Check for path traversal attempts
-    if (path.includes('..') || path.includes('//') || path.startsWith('/')) {
+    if (!PathValidators.isSafePath(path) || path.startsWith('/')) {
       logger.warn('Potential path traversal attempt detected', {
         operation: 'validate_magazine_path',
         path,
@@ -272,7 +272,7 @@ export const PathValidators = {
       return false
     }
     
-    const pathPattern = /^\d+\/(pages\/sayfa_\d{3}\.webp|kapak\.webp|logs\/upload-.+\.txt)$/
+    const pathPattern = /^\d+\/(pages\/sayfa_\d{3,}\.webp|kapak\.webp|logs\/upload-[^/]+\.txt)$/
     return pathPattern.test(path)
   },
   
@@ -285,9 +285,9 @@ export const PathValidators = {
     if (!TypeGuards.isNonEmptyString(path)) return false
     
     // Security check
-    if (path.includes('..') || path.includes('//')) return false
+    if (!PathValidators.isSafePath(path) || path.startsWith('/')) return false
     
-    const pagePattern = /^\d+\/pages\/sayfa_\d{3}\.webp$/
+    const pagePattern = /^\d+\/pages\/sayfa_\d{3,}\.webp$/
     return pagePattern.test(path)
   },
   
@@ -300,7 +300,7 @@ export const PathValidators = {
     if (!TypeGuards.isNonEmptyString(path)) return false
     
     // Security check
-    if (path.includes('..') || path.includes('//')) return false
+    if (!PathValidators.isSafePath(path) || path.startsWith('/')) return false
     
     const coverPattern = /^\d+\/kapak\.webp$/
     return coverPattern.test(path)
@@ -315,9 +315,9 @@ export const PathValidators = {
     if (!TypeGuards.isNonEmptyString(path)) return false
     
     // Security check
-    if (path.includes('..') || path.includes('//')) return false
+    if (!PathValidators.isSafePath(path) || path.startsWith('/')) return false
     
-    const logsPattern = /^\d+\/logs\/upload-.+\.txt$/
+    const logsPattern = /^\d+\/logs\/upload-[^/]+\.txt$/
     return logsPattern.test(path)
   },
   
@@ -335,7 +335,7 @@ export const PathValidators = {
       '//',      // Double slash
       '\\',      // Backslash (Windows path separator)
       '\0',      // Null byte
-      '%2e%2e',  // URL encoded ..
+      '%2e',     // URL encoded dot
       '%2f',     // URL encoded /
       '%5c',     // URL encoded \
     ]
@@ -391,8 +391,10 @@ export const PathParsers = {
    * @returns The page number or null if not found
    */
   extractPageNumber: (path: string): number | null => {
-    const match = path.match(/\/sayfa_(\d{3})\.webp$/)
-    return match ? parseInt(match[1], 10) : null
+    const match = path.match(/\/sayfa_(\d{3,})\.webp$/)
+    if (!match) return null
+    const pageNumber = parseInt(match[1], 10)
+    return pageNumber > 0 ? pageNumber : null
   },
   
   /**

@@ -1,10 +1,12 @@
 'use server'
 
-import { getAuthenticatedClient } from '@/lib/supabase/server'
+import { unstable_rethrow } from 'next/navigation'
+import { createPublicClient } from '@/lib/supabase/server'
 import { passwordChangeSchema } from '@/lib/validators/magazineSchemas'
-import { ValidationError, AuthenticationError } from '@/lib/errors/AppError'
-import { verifyCSRFOrigin } from '@/lib/services/authorization'
+import { AppError, AuthenticationError } from '@/lib/errors/AppError'
+import { requireAdmin, verifyCSRFOrigin } from '@/lib/services/authorization'
 import { rateLimiter } from '@/lib/services/rateLimiting'
+import { getErrorEntry } from '@/lib/constants/errorCatalog'
 
 export type PasswordChangeState = {
   success?: boolean
@@ -16,32 +18,25 @@ export async function changePassword(
   newPassword: string
 ): Promise<PasswordChangeState> {
   try {
-    // Validate input using Zod schema
     const validationResult = passwordChangeSchema.safeParse({
       currentPassword,
-      newPassword
+      newPassword,
     })
 
     if (!validationResult.success) {
       const firstError = validationResult.error.issues[0]
       return {
         success: false,
-        error: firstError.message
+        error: firstError.message,
       }
     }
 
-    // getAuthenticatedClient will redirect to login if not authenticated
-    const supabase = await getAuthenticatedClient()
+    const { userId, userEmail, supabase } = await requireAdmin()
 
-    // Get current user session
-    const { data: { user }, error: userError } = await supabase.auth.getUser()
-
-    if (userError || !user?.email) {
-      // Use error catalog for consistent session error messaging
-      const { getErrorEntry } = await import('@/lib/constants/errorCatalog')
+    if (!userEmail) {
       const errorEntry = getErrorEntry('AUTH_SESSION_EXPIRED')
       throw new AuthenticationError(
-        'Session not found',
+        'Session email not found',
         'session_expired',
         errorEntry.userMessage
       )
@@ -49,67 +44,60 @@ export async function changePassword(
 
     await verifyCSRFOrigin()
 
-    if (!rateLimiter.checkPasswordChangeLimit(user.id)) {
-      const resetTime = rateLimiter.getPasswordChangeResetTime(user.id)
+    if (!rateLimiter.checkAndConsumePasswordChange(userId)) {
+      const resetTime = rateLimiter.getPasswordChangeResetTime(userId)
       const minutesRemaining = resetTime ? Math.ceil(resetTime / 60000) : 15
       return {
         success: false,
-        error: `Çok fazla şifre değiştirme denemesi. Lütfen ${minutesRemaining} dakika sonra tekrar deneyin.`
+        error: `Çok fazla şifre değiştirme denemesi. Lütfen ${minutesRemaining} dakika sonra tekrar deneyin.`,
       }
     }
 
-    // Verify current password by attempting to sign in
-    const { error: signInError } = await supabase.auth.signInWithPassword({
-      email: user.email,
-      password: currentPassword
+    // Verify current password with a stateless public client so session cookies are not overwritten
+    const publicClient = createPublicClient()
+    const { error: signInError } = await publicClient.auth.signInWithPassword({
+      email: userEmail,
+      password: currentPassword,
     })
 
     if (signInError) {
-      rateLimiter.recordPasswordChangeAttempt(user.id)
-      // Use generic error message from catalog to avoid revealing security details
-      // Don't expose whether the current password was wrong
-      const { getErrorEntry } = await import('@/lib/constants/errorCatalog')
       const errorEntry = getErrorEntry('AUTH_INVALID_CREDENTIALS')
       return {
         success: false,
-        error: errorEntry.userMessage
+        error: errorEntry.userMessage,
       }
     }
 
-    // Update password
     const { error: updateError } = await supabase.auth.updateUser({
-      password: newPassword
+      password: newPassword,
     })
 
     if (updateError) {
-      rateLimiter.recordPasswordChangeAttempt(user.id)
-      // Use error catalog for consistent error messaging
-      const { getErrorEntry } = await import('@/lib/constants/errorCatalog')
       const errorEntry = getErrorEntry('GENERAL_OPERATION_FAILED')
       return {
         success: false,
-        error: errorEntry.userMessage
+        error: errorEntry.userMessage,
       }
     }
 
-    rateLimiter.resetPasswordChangeAttempts(user.id)
+    rateLimiter.resetPasswordChangeAttempts(userId)
 
     return {
-      success: true
+      success: true,
     }
   } catch (error) {
-    if (error instanceof ValidationError || error instanceof AuthenticationError) {
+    unstable_rethrow(error)
+    if (error instanceof AppError) {
       return {
         success: false,
-        error: error.userMessage
+        error: error.userMessage,
       }
     }
-    // Use error catalog for unexpected errors
-    const { getErrorEntry } = await import('@/lib/constants/errorCatalog')
+
     const errorEntry = getErrorEntry('GENERAL_OPERATION_FAILED')
     return {
       success: false,
-      error: errorEntry.userMessage
+      error: errorEntry.userMessage,
     }
   }
 }

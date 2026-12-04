@@ -25,31 +25,7 @@ export const DynamicFlipbookViewer = dynamic(
   }
 )
 
-// 2. Hero (ssr: true)
-export const DynamicHero = dynamic(
-  () =>
-    import('@/components/Hero').then((mod) => mod.Hero).catch((err) => {
-      logger.error('Dynamic Hero import failed', { error: err })
-      return {
-        default: () => (
-          <div className="py-20 bg-[#f9f9f9] text-center text-gray-500">
-            <h1 className="text-3xl font-bold">Balkon Dergisi</h1>
-            <p className="mt-2 text-sm">Keyfini çıkar, derin bir nefes al ve rahatla.</p>
-          </div>
-        ),
-      }
-    }),
-  {
-    ssr: true,
-    loading: () => (
-      <div className="py-20 bg-[#f9f9f9] flex flex-col items-center justify-center min-h-[400px]">
-        <div className="w-8 h-8 border-2 border-red-500/20 border-t-red-500 rounded-full animate-spin" />
-      </div>
-    ),
-  }
-)
-
-// 3. AnalyticsDashboard (ssr: false)
+// 2. AnalyticsDashboard (ssr: false)
 export const DynamicAnalyticsDashboard = dynamic(
   () =>
     import('@/app/(admin)/admin/analytics/AnalyticsDashboardClient').then((mod) => mod.AnalyticsDashboardClient).catch((err) => {
@@ -74,12 +50,16 @@ export const DynamicAnalyticsDashboard = dynamic(
   }
 )
 
-// 4. Preload PDF Worker helper
+// 3. Preload PDF Worker helper
 export const loadPDFWorker = () => {
   if (typeof window === 'undefined') return
 
   try {
     const workerUrl = '/pdf.worker.min.mjs'
+    if (document.querySelector(`link[rel="prefetch"][href="${workerUrl}"]`)) {
+      return
+    }
+
     const link = document.createElement('link')
     link.rel = 'prefetch'
     link.href = workerUrl

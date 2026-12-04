@@ -1,6 +1,6 @@
 /**
  * PerformanceMonitor - Tracks operation timing and logs slow operations
- * 
+ *
  * Requirements: 9.1, 9.2, 9.5
  */
 
@@ -13,40 +13,64 @@ export interface OperationMetrics {
   duration?: number
 }
 
+interface ActiveTimerEntry {
+  label: string
+  startTime: number
+}
+
 export class PerformanceMonitor {
-  private metrics: Map<string, number> = new Map()
+  private metrics: Map<string, ActiveTimerEntry> = new Map()
   private readonly slowOperationThreshold: number
+  private timerCounter = 0
 
   constructor(slowOperationThreshold: number = 1000) {
     this.slowOperationThreshold = slowOperationThreshold
   }
 
   /**
-   * Start timing an operation
-   * Requirement 9.1: Log start time for operations
+   * Start timing an operation and return a unique timer ID.
    */
-  start(label: string): void {
-    this.metrics.set(label, Date.now())
+  start(label: string): string {
+    const timerId = `${label}:${++this.timerCounter}`
+    this.metrics.set(timerId, {
+      label,
+      startTime: performance.now(),
+    })
+    return timerId
   }
 
   /**
-   * End timing an operation and log if slow
-   * Requirement 9.2: Log slow queries (>1 second) with details
-   * Requirement 9.5: Log success or failure status with relevant metrics
+   * End timing an operation (by timer ID or fallback label) and log if slow.
    */
-  end(label: string): number {
-    const start = this.metrics.get(label)
-    if (!start) {
-      console.warn(`PerformanceMonitor: No start time found for "${label}"`)
+  end(timerIdOrLabel: string): number {
+    let entryKey = timerIdOrLabel
+    let entry = this.metrics.get(entryKey)
+
+    if (!entry) {
+      // Fallback lookup by label for backward compatibility with callers passing raw label
+      for (const [key, candidate] of this.metrics.entries()) {
+        if (candidate.label === timerIdOrLabel) {
+          entryKey = key
+          entry = candidate
+          break
+        }
+      }
+    }
+
+    if (!entry) {
+      logger.warn(`PerformanceMonitor: No start time found for "${timerIdOrLabel}"`)
       return 0
     }
 
-    const duration = Date.now() - start
-    this.metrics.delete(label)
+    const duration = Math.max(0, Math.round(performance.now() - entry.startTime))
+    this.metrics.delete(entryKey)
 
-    // Log slow operations
     if (duration > this.slowOperationThreshold) {
-      console.warn(`[SLOW OPERATION] ${label} took ${duration}ms (threshold: ${this.slowOperationThreshold}ms)`)
+      logger.warn(`[SLOW OPERATION] ${entry.label} took ${duration}ms`, {
+        operation: entry.label,
+        duration,
+        threshold: this.slowOperationThreshold,
+      })
     }
 
     return duration
@@ -54,54 +78,55 @@ export class PerformanceMonitor {
 
   /**
    * Measure an async operation and log timing
-   * Requirement 9.1: Log start time, end time, and duration
-   * Requirement 9.5: Log success or failure status with relevant metrics
    */
   async measure<T>(
     label: string,
     operation: () => Promise<T>
   ): Promise<T> {
-    this.start(label)
+    const timerId = this.start(label)
 
     try {
       const result = await operation()
-      const duration = this.end(label)
-      
+      const duration = this.end(timerId)
+
       logger.debug(`Performance: ${label}: ${duration}ms (success)`)
-      
+
       return result
     } catch (error) {
-      const duration = this.end(label)
-      
-      console.error(`[PERFORMANCE] ${label}: ${duration}ms (failed)`, {
-        error: error instanceof Error ? error.message : String(error)
+      const duration = this.end(timerId)
+
+      logger.error(`[PERFORMANCE] ${label}: ${duration}ms (failed)`, {
+        operation: label,
+        duration,
+        error: error instanceof Error ? error.message : String(error),
       })
-      
+
       throw error
     }
   }
 
   /**
    * Measure a synchronous operation and log timing
-   * Requirement 9.1: Log start time, end time, and duration
    */
   measureSync<T>(label: string, operation: () => T): T {
-    this.start(label)
+    const timerId = this.start(label)
 
     try {
       const result = operation()
-      const duration = this.end(label)
-      
+      const duration = this.end(timerId)
+
       logger.debug(`Performance: ${label}: ${duration}ms (success)`)
-      
+
       return result
     } catch (error) {
-      const duration = this.end(label)
-      
-      console.error(`[PERFORMANCE] ${label}: ${duration}ms (failed)`, {
-        error: error instanceof Error ? error.message : String(error)
+      const duration = this.end(timerId)
+
+      logger.error(`[PERFORMANCE] ${label}: ${duration}ms (failed)`, {
+        operation: label,
+        duration,
+        error: error instanceof Error ? error.message : String(error),
       })
-      
+
       throw error
     }
   }
@@ -110,11 +135,11 @@ export class PerformanceMonitor {
    * Get all active metrics (operations that have started but not ended)
    */
   getActiveMetrics(): OperationMetrics[] {
-    const now = Date.now()
-    return Array.from(this.metrics.entries()).map(([label, startTime]) => ({
+    const now = performance.now()
+    return Array.from(this.metrics.values()).map(({ label, startTime }) => ({
       label,
       startTime,
-      duration: now - startTime
+      duration: Math.max(0, Math.round(now - startTime)),
     }))
   }
 
@@ -126,5 +151,4 @@ export class PerformanceMonitor {
   }
 }
 
-// Export a singleton instance for convenience
 export const performanceMonitor = new PerformanceMonitor()

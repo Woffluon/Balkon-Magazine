@@ -6,6 +6,8 @@
  */
 
 import { toast } from 'sonner'
+import { AppError, ValidationError } from '@/lib/errors/AppError'
+import { UPLOAD_LIMITS } from '@/lib/constants/upload'
 
 /**
  * Upload error categories
@@ -24,8 +26,78 @@ export type UploadError =
  * @returns Categorized error object
  */
 export function categorizeError(error: unknown): UploadError {
-  const errorMessage = error instanceof Error ? error.message : String(error)
+  const errorMessage =
+    error instanceof AppError
+      ? error.userMessage || error.message
+      : error instanceof Error
+        ? error.message
+        : String(error)
   const lowerMessage = errorMessage.toLowerCase()
+
+  if (error instanceof AppError) {
+    const code = error.code
+
+    if (
+      code === 'NETWORK_CONNECTION_FAILED' ||
+      code === 'NETWORK_TIMEOUT' ||
+      code === 'NETWORK_RATE_LIMIT' ||
+      code === 'PROCESSING_TIMEOUT' ||
+      code === 'DATABASE_CONNECTION_FAILED' ||
+      code === 'DATABASE_QUERY_TIMEOUT'
+    ) {
+      return {
+        type: 'network',
+        message: errorMessage,
+      }
+    }
+
+    if (
+      code === 'VALIDATION_FILE_TOO_LARGE' ||
+      (error instanceof ValidationError && (error.field === 'fileSize' || error.constraint === 'max'))
+    ) {
+      const sizeMatch = errorMessage.match(/(\d+)\s*(mb|gb)/i)
+      const maxSize = sizeMatch ? parseInt(sizeMatch[1], 10) : UPLOAD_LIMITS.MAX_BODY_SIZE_MB
+      return {
+        type: 'file_size',
+        message: errorMessage,
+        maxSize,
+      }
+    }
+
+    if (
+      code === 'VALIDATION_INVALID_FILE_TYPE' ||
+      code === 'PROCESSING_UNSUPPORTED_FORMAT' ||
+      (error instanceof ValidationError &&
+        (error.field === 'contentType' ||
+          error.field === 'fileData' ||
+          error.constraint === 'mime' ||
+          error.constraint === 'magic_bytes' ||
+          error.constraint === 'invalid_type'))
+    ) {
+      return {
+        type: 'file_type',
+        message: errorMessage,
+        expectedTypes: ['PDF', 'JPEG', 'PNG', 'WebP'],
+      }
+    }
+
+    if (
+      code.startsWith('STORAGE_') ||
+      code.startsWith('DATABASE_') ||
+      code.startsWith('DB_') ||
+      code.startsWith('PROCESSING_') ||
+      code.startsWith('OPERATION_') ||
+      code === 'GENERAL_SERVER_ERROR' ||
+      code === 'GENERAL_SERVICE_UNAVAILABLE' ||
+      code === 'GENERAL_MAINTENANCE' ||
+      code === 'INVALID_SERVER_RESPONSE'
+    ) {
+      return {
+        type: 'server',
+        message: errorMessage,
+      }
+    }
+  }
 
   // Network errors
   if (
@@ -50,7 +122,7 @@ export function categorizeError(error: unknown): UploadError {
   ) {
     // Try to extract max size from error message
     const sizeMatch = errorMessage.match(/(\d+)\s*(mb|gb)/i)
-    const maxSize = sizeMatch ? parseInt(sizeMatch[1]) : 100
+    const maxSize = sizeMatch ? parseInt(sizeMatch[1], 10) : UPLOAD_LIMITS.MAX_BODY_SIZE_MB
     
     return {
       type: 'file_size',

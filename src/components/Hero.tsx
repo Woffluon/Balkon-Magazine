@@ -23,20 +23,20 @@ export function Hero({
     'Balkon Dergisi',
     'Hero.title'
   )
-  
+
   const validatedSubtitle = ValidationHelpers.validateOrDefault(
     subtitle,
     TypeGuards.isNonEmptyString,
     'Keyfini çıkar, derin bir nefes al ve rahatla.',
     'Hero.subtitle'
   )
-  
+
   const handleScrollToMagazines = () => {
     try {
       const magazineSection = document.querySelector('[data-magazine-grid]')
       if (magazineSection) {
         magazineSection.scrollIntoView({ behavior: 'smooth' })
-        
+
         logger.debug('Scrolled to magazine section from hero', {
           component: 'Hero',
           operation: 'handleScrollToMagazines'
@@ -55,7 +55,7 @@ export function Hero({
       })
     }
   }
-  
+
   const handleKeyboardNavigation = (keyboardEvent: React.KeyboardEvent) => {
     if (keyboardEvent.key === 'Enter' || keyboardEvent.key === ' ') {
       keyboardEvent.preventDefault()
@@ -79,21 +79,7 @@ export function Hero({
       opacity: 0,
     },
   };
-  const scaleVariants = {
-    visible: (i: number) => ({
-      opacity: 1,
-      filter: "blur(0px)",
-      transition: {
-        delay: i * 0.4,
-        duration: 0.5,
-      },
-    }),
-    hidden: {
-      filter: "blur(10px)",
-      opacity: 0,
-    },
-  };
-  
+
   return (
     <section className="py-8 px-4 lg:py-10 lg:px-5 xl:py-12 xl:px-6 bg-[#f9f9f9]" ref={heroRef}>
       <div className="max-w-6xl lg:max-w-7xl xl:max-w-8xl mx-auto lg:scale-105 xl:scale-105 transform-gpu">
@@ -114,43 +100,35 @@ export function Hero({
             </div>
           </div>
 
-          <TimelineContent
-            as="figure"
-            animationNum={4}
-            timelineRef={heroRef}
-            customVariants={scaleVariants}
-            className="relative group"
-          >
-            <>
-              {/* Invisible SVG definition for clipPath */}
-              <svg width="0" height="0" className="absolute pointer-events-none">
-                <defs>
-                  <clipPath
-                    id="clip-inverted"
-                    clipPathUnits="objectBoundingBox"
-                  >
-                    <path
-                      d="M0.0998072 1H0.422076H0.749756C0.767072 1 0.774207 0.961783 0.77561 0.942675V0.807325C0.777053 0.743631 0.791844 0.731953 0.799059 0.734076H0.969813C0.996268 0.730255 1.00088 0.693206 0.999875 0.675159V0.0700637C0.999875 0.0254777 0.985045 0.00477707 0.977629 0H0.902473C0.854975 0 0.890448 0.138535 0.850165 0.138535H0.0204424C0.00408849 0.142357 0 0.180467 0 0.199045V0.410828C0 0.449045 0.0136283 0.46603 0.0204424 0.469745H0.0523086C0.0696245 0.471019 0.0735527 0.497877 0.0733523 0.511146V0.915605C0.0723903 0.983121 0.090588 1 0.0998072 1Z"
-                      fill="#D9D9D9"
-                    />
-                  </clipPath>
-                </defs>
-              </svg>
-              {/* Responsive Container with Clip Path */}
-              <div 
-                className="w-full relative aspect-[100/40] overflow-hidden" 
-                style={{ clipPath: 'url(#clip-inverted)', WebkitClipPath: 'url(#clip-inverted)' }}
-              >
-                <OptimizedImage
-                  src="/hero_image.webp"
-                  alt="Balkon Dergisi Kapak Görseli"
-                  fill
-                  priority
-                  className="object-cover"
-                />
-              </div>
-            </>
-          </TimelineContent>
+          <figure className="relative group">
+            {/* Invisible SVG definition for clipPath */}
+            <svg width="0" height="0" className="absolute pointer-events-none">
+              <defs>
+                <clipPath
+                  id="clip-inverted"
+                  clipPathUnits="objectBoundingBox"
+                >
+                  <path
+                    d="M0.0998072 1H0.422076H0.749756C0.767072 1 0.774207 0.961783 0.77561 0.942675V0.807325C0.777053 0.743631 0.791844 0.731953 0.799059 0.734076H0.969813C0.996268 0.730255 1.00088 0.693206 0.999875 0.675159V0.0700637C0.999875 0.0254777 0.985045 0.00477707 0.977629 0H0.902473C0.854975 0 0.890448 0.138535 0.850165 0.138535H0.0204424C0.00408849 0.142357 0 0.180467 0 0.199045V0.410828C0 0.449045 0.0136283 0.46603 0.0204424 0.469745H0.0523086C0.0696245 0.471019 0.0735527 0.497877 0.0733523 0.511146V0.915605C0.0723903 0.983121 0.090588 1 0.0998072 1Z"
+                    fill="#D9D9D9"
+                  />
+                </clipPath>
+              </defs>
+            </svg>
+            {/* Responsive Container with Clip Path */}
+            <div
+              className="w-full relative aspect-[100/40] overflow-hidden"
+              style={{ clipPath: 'url(#clip-inverted)', WebkitClipPath: 'url(#clip-inverted)' }}
+            >
+              <OptimizedImage
+                src="/hero_image.webp"
+                alt="Balkon Dergisi Kapak Görseli"
+                fill
+                priority
+                className="object-cover"
+              />
+            </div>
+          </figure>
 
           {/* Stats */}
           <div className="flex flex-wrap lg:justify-start justify-between items-center py-6 mt-4 text-sm">
@@ -209,7 +187,6 @@ export function Hero({
                   type: "spring",
                   stiffness: 250,
                   damping: 30,
-                  delay: 3,
                 }}
               >
                 {validatedTitle}

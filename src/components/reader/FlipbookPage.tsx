@@ -62,14 +62,7 @@ const FlipbookPageBase = React.forwardRef<HTMLDivElement, FlipbookPageProps>(
       getSnapshot
     )
 
-    const [hasLoaded, setHasLoaded] = useState(() => isInWindow)
     const [hasError, setHasError] = useState(false)
-
-    useEffect(() => {
-      if (isInWindow && !hasLoaded) {
-        setHasLoaded(true)
-      }
-    }, [isInWindow, hasLoaded])
 
     useEffect(() => {
       setHasError(false)
@@ -80,7 +73,7 @@ const FlipbookPageBase = React.forwardRef<HTMLDivElement, FlipbookPageProps>(
       onImageError?.(index)
     }, [index, onImageError])
 
-    const shouldRenderImage = isInWindow || hasLoaded
+    const shouldRenderImage = isInWindow
 
     return (
       <div

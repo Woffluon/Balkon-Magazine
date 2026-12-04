@@ -1,12 +1,13 @@
 'use server'
 
 import { revalidatePath, updateTag } from 'next/cache'
-import { createStandardizedSupabaseClient } from '@/lib/utils/supabaseClientUtils'
+import { unstable_rethrow } from 'next/navigation'
+import type { SupabaseClient } from '@supabase/supabase-js'
 import { parseFormDataWithZod } from '@/lib/validators/formDataParser'
 import {
   MagazineFormSchema,
   DeleteMagazineSchema,
-  RenameMagazineSchema
+  RenameMagazineSchema,
 } from '@/lib/validators/formDataSchemas'
 import { MagazineService } from '@/lib/services/MagazineService'
 import { StorageFactory } from '@/lib/services/storage/StorageFactory'
@@ -16,50 +17,30 @@ import { rateLimiter } from '@/lib/services/rateLimiting'
 import { verifyCSRFOrigin, requireAdmin } from '@/lib/services/authorization'
 import { APP_CONFIG } from '@/lib/config/app-config'
 import { ValidationError } from '@/lib/errors/AppError'
-import type { Result } from '@/lib/errors/errorHandler'
-
-/**
- * Service factory helper function
- * Creates a MagazineService instance with all dependencies
- */
-async function createMagazineService(): Promise<MagazineService> {
-  const supabase = await createStandardizedSupabaseClient({
-    context: 'server-auth',
-    component: 'AdminActions',
-    operation: 'createMagazineService'
-  })
-  
-  // MagazineService will create its own StorageService instance
-  return new MagazineService(supabase)
-}
+import { ErrorHandler, type Result } from '@/lib/errors/errorHandler'
 
 /**
  * Validates authentication and rate limiting for magazine record addition
- * Separates authentication and rate limiting concerns
  */
 async function validateAddMagazineRequest(formData: FormData) {
   const { logger } = await import('@/lib/services/Logger')
-  
-  // Require admin role
+
   const authContext = await requireAdmin()
   const userId = authContext.userId
-  
+
   logger.info('Add magazine record request received', {
     operation: 'addMagazineRecord',
-    userId
+    userId,
   })
-  
-  // Verify CSRF origin
+
   await verifyCSRFOrigin()
-  
-  // Check upload rate limit
-  if (!rateLimiter.checkUploadLimit(userId)) {
+
+  if (!rateLimiter.checkAndConsumeUpload(userId)) {
     const resetTime = rateLimiter.getUploadResetTime(userId)
     const { millisecondsPerMinute } = APP_CONFIG.system.time
     const defaultWaitMinutes = 60
     const minutesRemaining = resetTime ? Math.ceil(resetTime / millisecondsPerMinute) : defaultWaitMinutes
-    
-    const { ValidationError } = await import('@/lib/errors/AppError')
+
     throw new ValidationError(
       `Upload limit exceeded. Maximum 10 uploads per hour. Please try again in ${minutesRemaining} minutes.`,
       'rate_limit',
@@ -67,84 +48,69 @@ async function validateAddMagazineRequest(formData: FormData) {
       `Yükleme limiti aşıldı. Lütfen ${minutesRemaining} dakika sonra tekrar deneyin.`
     )
   }
-  
+
   const data = parseFormDataWithZod(formData, MagazineFormSchema)
-  
+
   logger.info('Validated add magazine request', {
     operation: 'addMagazineRecord',
     issueNumber: data.issue_number,
     title: data.title,
-    userId
+    userId,
   })
-  
+
   return { authContext, data }
 }
 
 /**
  * Performs the magazine creation operation
- * Handles the core business logic of creating a magazine record
  */
-async function performMagazineCreation(data: unknown, userId: string) {
+async function performMagazineCreation(
+  data: unknown,
+  userId: string,
+  supabase: SupabaseClient
+) {
   const { logger } = await import('@/lib/services/Logger')
-  
-  const magazineService = await createMagazineService()
+
+  const magazineService = new MagazineService(supabase)
   await magazineService.createMagazine(data)
-  
-  // Record successful upload attempt
-  rateLimiter.recordUploadAttempt(userId)
-  
+
   logger.info('Magazine record added successfully', {
     operation: 'addMagazineRecord',
     issueNumber: (data as { issue_number?: unknown })?.issue_number,
-    userId
+    userId,
   })
 }
 
 /**
  * Revalidates cache and paths after magazine creation
- * Handles cache invalidation concerns
  */
 function revalidateAfterCreation(issueNumber: number) {
-  // Revalidate cache and paths (Requirements 8.2, 8.4)
-  updateTag('magazines') // Invalidate magazines cache
+  updateTag('magazines')
   revalidatePath('/admin')
   revalidatePath('/')
   revalidatePath(`/dergi/${issueNumber}`)
 }
 
 /**
- * Adds or updates a magazine record in the database
- * Uses upsert logic based on issue_number
- * 
- * Implements storage error handling (Requirements 1.3):
- * - Wraps operations in try-catch
- * - Returns Result<void> type
- * - Logs errors with context
- * 
- * Refactored to separate concerns (Requirements 2.1, 2.4):
- * - Authentication and rate limiting
- * - Business logic execution
- * - Cache invalidation
- * 
- * @returns Result<void> indicating success or failure
+ * Adds a magazine record in the database
  */
 export async function addMagazineRecord(formData: FormData): Promise<Result<void>> {
   const { logger } = await import('@/lib/services/Logger')
-  const { ErrorHandler } = await import('@/lib/errors/errorHandler')
-  
+
   try {
     const { authContext, data } = await validateAddMagazineRequest(formData)
-    await performMagazineCreation(data, authContext.userId)
+    await performMagazineCreation(data, authContext.userId, authContext.supabase)
     revalidateAfterCreation(data.issue_number)
-    
+
     return ErrorHandler.success(undefined)
   } catch (error) {
+    unstable_rethrow(error)
     logger.error('Failed to add magazine record', {
       operation: 'addMagazineRecord',
       error: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined
+      stack: error instanceof Error ? error.stack : undefined,
     })
-    
+
     const appError = ErrorHandler.handleUnknownError(error)
     return ErrorHandler.failure(appError)
   }
@@ -152,59 +118,58 @@ export async function addMagazineRecord(formData: FormData): Promise<Result<void
 
 /**
  * Validates and authenticates delete magazine request
- * Separates authentication and validation concerns from business logic
  */
 async function validateDeleteMagazineRequest(formData: FormData) {
   const { logger } = await import('@/lib/services/Logger')
-  
-  // Require admin role
+
   const authContext = await requireAdmin()
-  
+
   logger.info('Delete magazine request received', {
     operation: 'deleteMagazine',
-    userId: authContext.userId
+    userId: authContext.userId,
   })
-  
-  // Verify CSRF origin
+
   await verifyCSRFOrigin()
-  
+
   const data = parseFormDataWithZod(formData, DeleteMagazineSchema)
-  
+
   logger.info('Validated delete magazine request', {
     operation: 'deleteMagazine',
     magazineId: data.id,
     issueNumber: data.issue_number,
-    userId: authContext.userId
+    version: data.version,
+    userId: authContext.userId,
   })
-  
+
   return { authContext, data }
 }
 
 /**
  * Performs the magazine deletion operation
- * Handles the core business logic of deleting a magazine
  */
-async function performMagazineDeletion(data: { id: string; issue_number: number }, userId: string) {
+async function performMagazineDeletion(
+  data: { id: string; issue_number: number; version?: number },
+  userId: string,
+  supabase: SupabaseClient
+) {
   const { logger } = await import('@/lib/services/Logger')
-  
-  const magazineService = await createMagazineService()
+
+  const magazineService = new MagazineService(supabase)
   await magazineService.deleteMagazine(data)
-  
+
   logger.info('Magazine deleted successfully', {
     operation: 'deleteMagazine',
     magazineId: data.id,
     issueNumber: data.issue_number,
-    userId
+    userId,
   })
 }
 
 /**
  * Revalidates cache and paths after magazine deletion
- * Handles cache invalidation concerns
  */
 function revalidateAfterDeletion(issueNumber: number) {
-  // Revalidate cache and paths (Requirements 8.2, 8.4)
-  updateTag('magazines') // Invalidate magazines cache
+  updateTag('magazines')
   revalidatePath('/admin')
   revalidatePath('/')
   revalidatePath(`/dergi/${issueNumber}`)
@@ -212,35 +177,24 @@ function revalidateAfterDeletion(issueNumber: number) {
 
 /**
  * Deletes a magazine and all its associated storage files
- * 
- * Implements transactional consistency (Requirements 1.6, 6.4):
- * - Returns Result<void> type for type-safe error handling
- * - Logs all operations with context
- * - Provides detailed error responses
- * - Maintains transactional consistency (storage-first, database-second)
- * 
- * Refactored to separate concerns (Requirements 2.1, 2.4):
- * - Authentication and validation
- * - Business logic execution
- * - Cache invalidation
  */
 export async function deleteMagazine(formData: FormData): Promise<Result<void>> {
   const { logger } = await import('@/lib/services/Logger')
-  const { ErrorHandler } = await import('@/lib/errors/errorHandler')
-  
+
   try {
     const { authContext, data } = await validateDeleteMagazineRequest(formData)
-    await performMagazineDeletion(data, authContext.userId)
+    await performMagazineDeletion(data, authContext.userId, authContext.supabase)
     revalidateAfterDeletion(data.issue_number)
-    
+
     return ErrorHandler.success(undefined)
   } catch (error) {
+    unstable_rethrow(error)
     logger.error('Failed to delete magazine', {
       operation: 'deleteMagazine',
       error: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined
+      stack: error instanceof Error ? error.stack : undefined,
     })
-    
+
     const appError = ErrorHandler.handleUnknownError(error)
     return ErrorHandler.failure(appError)
   }
@@ -248,24 +202,21 @@ export async function deleteMagazine(formData: FormData): Promise<Result<void>> 
 
 /**
  * Validates and authenticates rename magazine request
- * Separates authentication and validation concerns from business logic
  */
 async function validateRenameMagazineRequest(formData: FormData) {
   const { logger } = await import('@/lib/services/Logger')
-  
-  // Require admin role
+
   const authContext = await requireAdmin()
-  
+
   logger.info('Rename magazine request received', {
     operation: 'renameMagazine',
-    userId: authContext.userId
+    userId: authContext.userId,
   })
-  
-  // Verify CSRF origin
+
   await verifyCSRFOrigin()
-  
+
   const data = parseFormDataWithZod(formData, RenameMagazineSchema)
-  
+
   logger.info('Validated rename magazine request', {
     operation: 'renameMagazine',
     magazineId: data.id,
@@ -273,41 +224,39 @@ async function validateRenameMagazineRequest(formData: FormData) {
     newIssue: data.new_issue,
     newTitle: data.new_title,
     version: data.version,
-    userId: authContext.userId
+    userId: authContext.userId,
   })
-  
+
   return { authContext, data }
 }
 
 /**
  * Performs the magazine rename operation
- * Handles the core business logic of renaming a magazine
  */
 async function performMagazineRename(
-  data: { id: string; old_issue: number; new_issue: number; new_title?: string; version: number }, 
-  userId: string
+  data: { id: string; old_issue: number; new_issue: number; new_title?: string; version: number },
+  userId: string,
+  supabase: SupabaseClient
 ) {
   const { logger } = await import('@/lib/services/Logger')
-  
-  const magazineService = await createMagazineService()
+
+  const magazineService = new MagazineService(supabase)
   await magazineService.renameMagazine(data)
-  
+
   logger.info('Magazine renamed successfully', {
     operation: 'renameMagazine',
     magazineId: data.id,
     oldIssue: data.old_issue,
     newIssue: data.new_issue,
-    userId
+    userId,
   })
 }
 
 /**
  * Revalidates cache and paths after magazine rename
- * Handles cache invalidation for both old and new paths
  */
 function revalidateAfterRename(oldIssue: number, newIssue: number) {
-  // Revalidate cache and paths (Requirements 8.2, 8.4)
-  updateTag('magazines') // Invalidate magazines cache
+  updateTag('magazines')
   revalidatePath('/admin')
   revalidatePath('/')
   revalidatePath(`/dergi/${oldIssue}`)
@@ -317,38 +266,24 @@ function revalidateAfterRename(oldIssue: number, newIssue: number) {
 /**
  * Renames a magazine by updating issue number and/or title
  * Moves all associated storage files to new paths
- * 
- * Implements comprehensive error handling (Requirements 1.7, 5.3, 6.5):
- * - Wraps entire operation in try-catch
- * - Tracks individual file operation results
- * - Uses Promise.allSettled for parallel operations (in MagazineService)
- * - Returns detailed failure reports
- * - Implements partial success handling
- * 
- * Refactored to separate concerns (Requirements 2.1, 2.4):
- * - Authentication and validation
- * - Business logic execution
- * - Cache invalidation
- * 
- * @returns Result<void> with detailed error information on failure
  */
 export async function renameMagazine(formData: FormData): Promise<Result<void>> {
   const { logger } = await import('@/lib/services/Logger')
-  const { ErrorHandler } = await import('@/lib/errors/errorHandler')
-  
+
   try {
     const { authContext, data } = await validateRenameMagazineRequest(formData)
-    await performMagazineRename(data, authContext.userId)
+    await performMagazineRename(data, authContext.userId, authContext.supabase)
     revalidateAfterRename(data.old_issue, data.new_issue)
-    
+
     return ErrorHandler.success(undefined)
   } catch (error) {
+    unstable_rethrow(error)
     logger.error('Failed to rename magazine', {
       operation: 'renameMagazine',
       error: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined
+      stack: error instanceof Error ? error.stack : undefined,
     })
-    
+
     const appError = ErrorHandler.handleUnknownError(error)
     return ErrorHandler.failure(appError)
   }
@@ -356,11 +291,10 @@ export async function renameMagazine(formData: FormData): Promise<Result<void>> 
 
 /**
  * Prepares log data and path for upload
- * Separates data preparation concerns from upload logic
  */
 async function prepareLogData(issue: string, content: string) {
   const { logger } = await import('@/lib/services/Logger')
-  
+
   const decimalBase = 10
   const issueNumber = parseInt(issue, decimalBase)
   if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
@@ -374,36 +308,22 @@ async function prepareLogData(issue: string, content: string) {
 
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
   const path = STORAGE_PATHS.getLogsPath(issueNumber, timestamp)
-  
+
   logger.debug('Preparing upload log', {
     operation: 'saveUploadLog',
     issueNumber,
-    path
+    path,
   })
-  
+
   return { path, issueNumber, contentLength: content.length }
 }
 
 /**
- * Saves upload logs to storage
- * Uses SupabaseStorageService for consistent storage operations
- * 
- * Implements storage error handling (Requirements 1.3):
- * - Wraps storage operations in try-catch
- * - Transforms storage errors to StorageError
- * - Returns Result<string> type
- * - Logs errors with context
- * 
- * Refactored to separate concerns (Requirements 2.1, 2.4):
- * - Data preparation and path generation
- * - Log upload execution
- * 
- * @returns Result<string> with log path on success or error details on failure
+ * Captures upload logs server-side
  */
 export async function saveUploadLog(issue: string, content: string): Promise<Result<string>> {
   const { logger } = await import('@/lib/services/Logger')
-  const { ErrorHandler } = await import('@/lib/errors/errorHandler')
-  
+
   try {
     await requireAdmin()
     await verifyCSRFOrigin()
@@ -412,18 +332,19 @@ export async function saveUploadLog(issue: string, content: string): Promise<Res
       operation: 'saveUploadLog',
       issueNumber,
       path,
-      contentLength
+      contentLength,
     })
-    
+
     return ErrorHandler.success(path)
   } catch (error) {
+    unstable_rethrow(error)
     logger.error('Failed to save upload log', {
       operation: 'saveUploadLog',
       issue,
       error: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined
+      stack: error instanceof Error ? error.stack : undefined,
     })
-    
+
     const appError = ErrorHandler.handleUnknownError(error)
     return ErrorHandler.failure(appError)
   }
@@ -431,44 +352,93 @@ export async function saveUploadLog(issue: string, content: string): Promise<Res
 
 /**
  * Revalidates a specific magazine page by issue number
- * Triggers on-demand ISR revalidation for the magazine detail page
- * Also revalidates the home page to reflect any changes
  */
-export async function revalidateMagazinePage(issueNumber: number) {
-  await requireAdmin()
-  
-  revalidatePath(`/dergi/${issueNumber}`)
-  revalidatePath('/') // Also revalidate home page
-  
-  return { success: true, revalidated: [`/dergi/${issueNumber}`, '/'] }
+export async function revalidateMagazinePage(
+  issueNumber: number
+): Promise<Result<{ revalidated: string[] }>> {
+  const { logger } = await import('@/lib/services/Logger')
+
+  try {
+    await requireAdmin()
+    await verifyCSRFOrigin()
+
+    if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
+      throw new ValidationError(
+        'Invalid issue number for revalidation',
+        'issueNumber',
+        'positive_integer',
+        'Geçersiz sayı numarası.'
+      )
+    }
+
+    revalidatePath(`/dergi/${issueNumber}`)
+    revalidatePath('/')
+
+    return ErrorHandler.success({ revalidated: [`/dergi/${issueNumber}`, '/'] })
+  } catch (error) {
+    unstable_rethrow(error)
+    logger.error('Failed to revalidate magazine page', {
+      operation: 'revalidateMagazinePage',
+      issueNumber,
+      error: error instanceof Error ? error.message : String(error),
+    })
+
+    const appError = ErrorHandler.handleUnknownError(error)
+    return ErrorHandler.failure(appError)
+  }
 }
 
 /**
  * Revalidates the magazines cache tag
- * Triggers on-demand revalidation for all cached magazine data
- * Use this after publishing/unpublishing magazines or updating magazine metadata
  */
-export async function revalidateMagazines() {
-  await requireAdmin()
-  
-  updateTag('magazines')
-  revalidatePath('/') // Also revalidate home page
-  
-  return { success: true, revalidated: 'magazines tag' }
+export async function revalidateMagazines(): Promise<Result<{ revalidated: string }>> {
+  const { logger } = await import('@/lib/services/Logger')
+
+  try {
+    await requireAdmin()
+    await verifyCSRFOrigin()
+
+    updateTag('magazines')
+    revalidatePath('/')
+
+    return ErrorHandler.success({ revalidated: 'magazines tag' })
+  } catch (error) {
+    unstable_rethrow(error)
+    logger.error('Failed to revalidate magazines', {
+      operation: 'revalidateMagazines',
+      error: error instanceof Error ? error.message : String(error),
+    })
+
+    const appError = ErrorHandler.handleUnknownError(error)
+    return ErrorHandler.failure(appError)
+  }
 }
 
 /**
- * Validates authentication for file upload
- * Separates authentication concerns from upload logic
+ * Validates authentication, rate limiting, file content, and issue uniqueness for file upload
  */
-async function validateFileUploadRequest(path: string, fileData: ArrayBuffer, contentType: string) {
+async function validateFileUploadRequest(
+  path: string,
+  fileData: ArrayBuffer,
+  contentType: string
+) {
   const { logger } = await import('@/lib/services/Logger')
-  
-  // Require admin role for file uploads
-  await requireAdmin()
-  
-  // Verify CSRF origin
+
+  const authContext = await requireAdmin()
   await verifyCSRFOrigin()
+
+  if (!rateLimiter.checkAndConsumeFileUpload(authContext.userId)) {
+    const resetTime = rateLimiter.getFileUploadResetTime(authContext.userId)
+    const { millisecondsPerMinute } = APP_CONFIG.system.time
+    const minutesRemaining = resetTime ? Math.ceil(resetTime / millisecondsPerMinute) : 60
+
+    throw new ValidationError(
+      `File upload limit exceeded. Please try again in ${minutesRemaining} minutes.`,
+      'rate_limit',
+      'file_upload_limit',
+      `Dosya yükleme limiti aşıldı. Lütfen ${minutesRemaining} dakika sonra tekrar deneyin.`
+    )
+  }
 
   if (fileData.byteLength <= 0 || fileData.byteLength > UPLOAD_LIMITS.MAX_BODY_SIZE) {
     throw new ValidationError(
@@ -498,13 +468,36 @@ async function validateFileUploadRequest(path: string, fileData: ArrayBuffer, co
       'Dosya içeriği geçerli bir WebP görseli değil.'
     )
   }
-  
+
+  const issueNumber = parseInt(path.split('/')[0], 10)
+  const { data: existingMagazine, error: existingError } = await authContext.supabase
+    .from('magazines')
+    .select('id')
+    .eq('issue_number', issueNumber)
+    .maybeSingle()
+
+  if (existingError) {
+    throw ErrorHandler.handleSupabaseError(existingError, 'select', 'magazines')
+  }
+
+  if (existingMagazine) {
+    throw new ValidationError(
+      `Issue number ${issueNumber} already exists`,
+      'path',
+      'duplicate_issue',
+      `Sayı ${issueNumber} zaten mevcut. Mevcut bir sayının dosyalarının üzerine yazılamaz.`
+    )
+  }
+
   logger.debug('Starting file upload', {
     operation: 'uploadFileToStorage',
     path,
     contentType,
-    size: fileData.byteLength
+    size: fileData.byteLength,
+    userId: authContext.userId,
   })
+
+  return authContext
 }
 
 function validateMagazineImagePath(path: string): void {
@@ -531,68 +524,39 @@ function hasWebPMagicBytes(fileData: ArrayBuffer): boolean {
 }
 
 /**
- * Performs the file upload operation
- * Handles the core business logic of uploading a file
+ * Performs the file upload operation using the already-authenticated Supabase client
  */
-async function performFileUpload(path: string, fileData: ArrayBuffer, contentType: string) {
+async function performFileUpload(
+  path: string,
+  fileData: ArrayBuffer,
+  contentType: string,
+  supabase: SupabaseClient
+) {
   const { logger } = await import('@/lib/services/Logger')
-  
-  // Create storage service with server-side Supabase client
-  const supabase = await createStandardizedSupabaseClient({
-    context: 'server-auth',
-    component: 'AdminActions',
-    operation: 'performFileUpload'
-  })
+
   const storageService = StorageFactory.getStorageService(supabase)
-  
-  // Convert ArrayBuffer to Blob for upload
   const blob = new Blob([fileData], { type: contentType })
-  
-  // Upload file to storage
+
   await storageService.upload(path, blob, {
     upsert: true,
-    contentType
+    contentType,
   })
-  
+
   logger.info('File uploaded successfully', {
     operation: 'uploadFileToStorage',
     path,
-    size: fileData.byteLength
+    size: fileData.byteLength,
   })
 }
 
 /**
  * Uploads a file to storage using server-side Supabase client
- * 
- * This server action handles file uploads securely on the server side,
- * preventing API keys from being exposed to the client.
- * 
- * Requirements 14.1-14.5:
- * - 14.1: Server action for file uploads instead of client-side calls
- * - 14.2: Marked with "use server" directive
- * - 14.3: Accepts FormData containing the file and metadata, extracting ArrayBuffer on the server (to bypass React serialization limits)
- * - 14.4: Uses server-side Supabase client with proper authentication
- * - 14.5: Returns success/error status to client
- * 
- * Implements storage error handling (Requirements 1.3):
- * - Wraps storage operations in try-catch
- * - Transforms storage errors to StorageError
- * - Returns Result<void> type
- * - Logs errors with context
- * 
- * Refactored to separate concerns (Requirements 2.1, 2.4):
- * - Authentication and validation
- * - File upload execution
- * 
- * @param formData - The FormData containing path, file (as Blob/File), and contentType
- * @returns Result<void> indicating success or failure
  */
 export async function uploadFileToStorage(
   formData: FormData
 ): Promise<Result<void>> {
   const { logger } = await import('@/lib/services/Logger')
-  const { ErrorHandler } = await import('@/lib/errors/errorHandler')
-  
+
   const path = formData.get('path') as string
   const file = formData.get('file') as File
   const contentType = formData.get('contentType') as string
@@ -608,21 +572,80 @@ export async function uploadFileToStorage(
     }
 
     const fileData = await file.arrayBuffer()
-    await validateFileUploadRequest(path, fileData, contentType)
-    await performFileUpload(path, fileData, contentType)
-    
+    const authContext = await validateFileUploadRequest(path, fileData, contentType)
+    await performFileUpload(path, fileData, contentType, authContext.supabase)
+
     return ErrorHandler.success(undefined)
   } catch (error) {
+    unstable_rethrow(error)
     logger.error('Server-side upload error', {
       operation: 'uploadFileToStorage',
       path: path || 'unknown',
       contentType: contentType || 'unknown',
       error: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined
+      stack: error instanceof Error ? error.stack : undefined,
     })
-    
+
     const appError = ErrorHandler.handleUnknownError(error)
     return ErrorHandler.failure(appError)
   }
 }
 
+/**
+ * Cleans up previously uploaded storage paths when an upload flow fails before completion.
+ */
+export async function cleanupUploadedPaths(paths: string[]): Promise<Result<void>> {
+  const { logger } = await import('@/lib/services/Logger')
+
+  try {
+    const authContext = await requireAdmin()
+    await verifyCSRFOrigin()
+
+    if (!Array.isArray(paths) || paths.length === 0) {
+      return ErrorHandler.success(undefined)
+    }
+
+    if (paths.length > UPLOAD_LIMITS.MAX_PDF_PAGES + 1) {
+      throw new ValidationError(
+        'Too many paths for cleanup',
+        'paths',
+        'max',
+        'Temizlenecek dosya sayısı limiti aşıldı.'
+      )
+    }
+
+    for (const path of paths) {
+      if (typeof path !== 'string') {
+        throw new ValidationError(
+          'Invalid storage path type',
+          'paths',
+          'type',
+          'Geçersiz dosya yolu.'
+        )
+      }
+      validateMagazineImagePath(path)
+    }
+
+    const storageService = StorageFactory.getStorageService(authContext.supabase)
+    await storageService.delete(paths)
+
+    logger.info('Cleaned up uploaded storage paths', {
+      operation: 'cleanupUploadedPaths',
+      count: paths.length,
+      userId: authContext.userId,
+    })
+
+    return ErrorHandler.success(undefined)
+  } catch (error) {
+    unstable_rethrow(error)
+    logger.error('Failed to clean up uploaded storage paths', {
+      operation: 'cleanupUploadedPaths',
+      count: Array.isArray(paths) ? paths.length : 0,
+      error: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : undefined,
+    })
+
+    const appError = ErrorHandler.handleUnknownError(error)
+    return ErrorHandler.failure(appError)
+  }
+}

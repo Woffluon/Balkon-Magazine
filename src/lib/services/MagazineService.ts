@@ -13,7 +13,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { ZodError } from 'zod'
-import { TransactionManager } from './TransactionManager'
+import { TransactionError, TransactionManager } from './TransactionManager'
 import { StorageService } from './storage/StorageService'
 import { StorageFactory } from './storage/StorageFactory'
 import { executeSupabaseQuery } from '@/lib/utils/supabaseClientUtils'
@@ -65,6 +65,79 @@ function createDuplicateIssueError(
   return err
 }
 
+function throwTransactionFailure(error: unknown, stepError: AppError | null): never {
+  if (error instanceof TransactionError) {
+    if (!error.rollbackSuccess) {
+      logger.error('Transaction failed with incomplete rollback', {
+        failedStep: error.failedStep,
+        rollbackErrors: error.rollbackErrors,
+        stepError: stepError?.message,
+      })
+    }
+
+    if (stepError) {
+      if (!error.rollbackSuccess) {
+        const baseDetails =
+          typeof stepError.details === 'object' && stepError.details !== null
+            ? (stepError.details as Record<string, unknown>)
+            : stepError.details !== undefined
+              ? { originalDetails: stepError.details }
+              : {}
+
+        stepError.details = {
+          ...baseDetails,
+          rollbackSuccess: false,
+          rollbackErrors: error.rollbackErrors,
+        }
+      }
+      stepError.cause = error
+      throw stepError
+    }
+
+    const wrapped = ErrorHandler.handleUnknownError(error)
+    wrapped.details = {
+      failedStep: error.failedStep,
+      rollbackSuccess: error.rollbackSuccess,
+      rollbackErrors: error.rollbackErrors,
+    }
+    wrapped.cause = error
+    throw wrapped
+  }
+
+  if (stepError) {
+    stepError.cause = error
+    throw stepError
+  }
+
+  throw ErrorHandler.handleUnknownError(error)
+}
+
+function resolveRenamedCoverUrl(
+  currentCoverUrl: string | null | undefined,
+  oldIssue: number,
+  newIssue: number,
+  movedFiles: Array<{ from: string; to: string }>
+): string | undefined {
+  const oldPrefix = `${oldIssue}/`
+  const newPrefix = `${newIssue}/`
+
+  if (currentCoverUrl) {
+    if (currentCoverUrl.startsWith(oldPrefix)) {
+      return `${newPrefix}${currentCoverUrl.slice(oldPrefix.length)}`
+    }
+    if (currentCoverUrl.includes(`/${oldPrefix}`)) {
+      return currentCoverUrl.replace(`/${oldPrefix}`, `/${newPrefix}`)
+    }
+  }
+
+  const movedCoverPath = `${newIssue}/kapak.webp`
+  if (movedFiles.some((move) => move.to === movedCoverPath)) {
+    return movedCoverPath
+  }
+
+  return undefined
+}
+
 export class MagazineService {
   private storage: StorageService
 
@@ -92,18 +165,6 @@ export class MagazineService {
           firstIssue?.code ?? 'invalid_input',
           userMessage,
           { zodError: error.issues }
-        )
-      }
-      if (error && typeof error === 'object' && 'errors' in error) {
-        const zodLike = error as { errors: Array<{ path: string[]; message: string }> }
-        const first = zodLike.errors[0]
-        const field = first?.path?.join('.') || 'input'
-        const userMessage = first?.message || 'Girilen bilgiler geçersiz. Lütfen kontrol edip tekrar deneyin.'
-        throw new ValidationError(
-          `Validation failed: ${userMessage}`,
-          field,
-          'invalid_input',
-          userMessage
         )
       }
       const errorMessage = error instanceof Error ? error.message : 'Bilinmeyen doğrulama hatası'
@@ -334,10 +395,7 @@ export class MagazineService {
       try {
         await transaction.execute()
       } catch (error) {
-        if (stepError) {
-          throw stepError
-        }
-        throw ErrorHandler.handleUnknownError(error)
+        throwTransactionFailure(error, stepError)
       }
 
       if (!createdMagazine) {
@@ -418,8 +476,11 @@ export class MagazineService {
             try {
               const files = await this.storage.listFilesRecursive(
                 STORAGE_CONFIG.BUCKET,
-                `${validated.old_issue}/pages`
+                String(validated.old_issue)
               )
+
+              const oldPrefix = `${validated.old_issue}/`
+              const newPrefix = `${validated.new_issue}/`
 
               logger.info('Moving files for rename', {
                 fileCount: files.length,
@@ -427,16 +488,17 @@ export class MagazineService {
                 to: validated.new_issue,
               })
 
-              const moves = files.map((file) => ({
-                from: file,
-                to: file.replace(
-                  `${validated.old_issue}/`,
-                  `${validated.new_issue}/`
-                ),
-              }))
+              const moves = files
+                .filter((file) => file.startsWith(oldPrefix))
+                .map((file) => ({
+                  from: file,
+                  to: `${newPrefix}${file.slice(oldPrefix.length)}`,
+                }))
 
-              await this.storage.moveFiles(STORAGE_CONFIG.BUCKET, moves)
-              movedFiles.push(...moves)
+              if (moves.length > 0) {
+                await this.storage.moveFiles(STORAGE_CONFIG.BUCKET, moves)
+                movedFiles.push(...moves)
+              }
 
               logger.info('Files moved successfully', {
                 fileCount: movedFiles.length,
@@ -473,6 +535,7 @@ export class MagazineService {
             issue_number: number
             version: number
             title?: string
+            cover_image_url?: string
           } = {
             issue_number: validated.new_issue,
             version: validated.version + 1,
@@ -480,6 +543,18 @@ export class MagazineService {
 
           if (validated.new_title) {
             update.title = validated.new_title
+          }
+
+          if (validated.new_issue !== validated.old_issue) {
+            const updatedCoverUrl = resolveRenamedCoverUrl(
+              current.cover_image_url,
+              validated.old_issue,
+              validated.new_issue,
+              movedFiles
+            )
+            if (updatedCoverUrl) {
+              update.cover_image_url = updatedCoverUrl
+            }
           }
 
           const { data, error } = await this.supabase
@@ -526,10 +601,7 @@ export class MagazineService {
       try {
         await transaction.execute()
       } catch (error) {
-        if (stepError) {
-          throw stepError
-        }
-        throw ErrorHandler.handleUnknownError(error)
+        throwTransactionFailure(error, stepError)
       }
 
       if (!updatedMagazine) {
@@ -559,7 +631,7 @@ export class MagazineService {
   }
 
   /**
-   * Deletes a magazine with storage-first approach
+   * Deletes a magazine with DB integrity check and storage-first approach
    */
   async deleteMagazine(input: unknown): Promise<void> {
     return performanceMonitor.measure('deleteMagazine', async () => {
@@ -570,14 +642,48 @@ export class MagazineService {
         input
       )
 
+      const current = await this.getMagazineWithVersion(validated.id)
+
+      if (current.issue_number !== validated.issue_number) {
+        logger.warn('Magazine deletion rejected: issue number mismatch', {
+          id: validated.id,
+          expectedIssueNumber: current.issue_number,
+          providedIssueNumber: validated.issue_number,
+        })
+        throw new ValidationError(
+          'Magazine issue number does not match database record',
+          'issue_number',
+          'mismatch',
+          'Dergi sayı numarası veritabanı kaydıyla eşleşmiyor.',
+          {
+            id: validated.id,
+            expectedIssueNumber: current.issue_number,
+            providedIssueNumber: validated.issue_number,
+          }
+        )
+      }
+
+      if (validated.version !== undefined && current.version !== validated.version) {
+        logger.warn('Magazine deletion failed: version conflict', {
+          id: validated.id,
+          expectedVersion: validated.version,
+          currentVersion: current.version,
+        })
+        throw createVersionConflictError({
+          id: validated.id,
+          expectedVersion: validated.version,
+          currentVersion: current.version,
+        })
+      }
+
       const files = await this.storage.listFilesRecursive(
         STORAGE_CONFIG.BUCKET,
-        String(validated.issue_number)
+        String(current.issue_number)
       )
 
       logger.info('Deleting storage files', {
         fileCount: files.length,
-        issue_number: validated.issue_number,
+        issue_number: current.issue_number,
       })
 
       if (files.length > 0) {
@@ -590,31 +696,38 @@ export class MagazineService {
           const errorMessage = error instanceof Error ? error.message : String(error)
           logger.error('Magazine deletion failed: storage deletion error', {
             error: errorMessage,
-            issue_number: validated.issue_number,
+            issue_number: current.issue_number,
             fileCount: files.length,
           })
           throw new StorageError(
             `Storage files could not be deleted: ${errorMessage}`,
             'delete',
-            String(validated.issue_number),
+            String(current.issue_number),
             'Depolama dosyaları silinemedi. Dergi kaydı korundu; lütfen tekrar deneyin.',
             true,
-            { originalError: error, issueNumber: validated.issue_number },
+            { originalError: error, issueNumber: current.issue_number },
             'STORAGE_DELETE_FAILED'
           )
         }
       }
 
-      const { error } = await this.supabase
+      let deleteQuery = this.supabase
         .from('magazines')
         .delete()
         .eq('id', validated.id)
+        .eq('issue_number', current.issue_number)
+
+      if (validated.version !== undefined) {
+        deleteQuery = deleteQuery.eq('version', validated.version)
+      }
+
+      const { error } = await deleteQuery
 
       if (error) {
         logger.error('Magazine deletion failed: database deletion error', {
           error: error.message,
           id: validated.id,
-          issue_number: validated.issue_number,
+          issue_number: current.issue_number,
         })
         throw new DatabaseError(
           `Database deletion failed after storage cleanup: ${error.message}`,
@@ -625,7 +738,7 @@ export class MagazineService {
           {
             originalError: error,
             id: validated.id,
-            issueNumber: validated.issue_number,
+            issueNumber: current.issue_number,
             cleanup: true,
           },
           'OPERATION_DELETE_PARTIAL_FAILURE'
@@ -634,7 +747,7 @@ export class MagazineService {
 
       logger.info('Magazine deletion completed successfully', {
         id: validated.id,
-        issue_number: validated.issue_number,
+        issue_number: current.issue_number,
       })
     })
   }

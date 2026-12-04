@@ -48,14 +48,38 @@ const ZoomContainerInner = React.forwardRef<ZoomContainerRef, ZoomContainerProps
         stateRef.current.isDragging = isDragging
     }, [scale, position, isDragging])
 
+    const clampPosition = useCallback((pos: { x: number; y: number }, currentScale: number) => {
+        const el = containerRef.current
+        if (!el) return pos
+
+        const rect = el.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return pos
+
+        const maxX = Math.max(0, (rect.width * (currentScale - 1)) / 2)
+        const maxY = Math.max(0, (rect.height * (currentScale - 1)) / 2)
+
+        return {
+            x: Math.min(Math.max(pos.x, -maxX), maxX),
+            y: Math.min(Math.max(pos.y, -maxY), maxY),
+        }
+    }, [])
+
+    const updatePosition = useCallback((nextPos: { x: number; y: number }, currentScale = stateRef.current.scale) => {
+        const clamped = clampPosition(nextPos, currentScale)
+        stateRef.current.position = clamped
+        setPosition(clamped)
+        return clamped
+    }, [clampPosition])
+
     // -- Helper to update scale and notify --
     const updateScale = useCallback((newScale: number) => {
         const clamped = Math.min(Math.max(newScale, minScale), maxScale)
         stateRef.current.scale = clamped
         setScale(clamped)
+        updatePosition(stateRef.current.position, clamped)
         onZoomChange?.(clamped)
         return clamped
-    }, [minScale, maxScale, onZoomChange])
+    }, [minScale, maxScale, onZoomChange, updatePosition])
 
     // -- Imperative Handle --
     React.useImperativeHandle(ref, () => ({
@@ -106,23 +130,16 @@ const ZoomContainerInner = React.forwardRef<ZoomContainerRef, ZoomContainerProps
             // Start Pan (enabled if zoomed OR locked)
             const currentScale = stateRef.current.scale
 
-            // If locked, we allow panning even at scale 1 (per requirement 3 modification)
-            // But we MUST stop propagation to prevent page flip
             if (locked) {
-                if (e.cancelable) {
-                    // We don't preventDefault immediately for locked unless we are sure it's a horizontal drag?
-                    // Actually, to prevent flip, we might need to consume the event.
-                    // But for now, let's treat it as a pan start.
-                }
-                // Don't return early! Fall through to drag logic
                 if (e.cancelable) e.stopPropagation() // Stop flipbook from seeing this
             } else {
                 if (currentScale === 1) return // Let normal scroll/flip happen if not zoomed and not locked
             }
 
-            setIsDragging(true)
+            stateRef.current.isDragging = true
             stateRef.current.startDragPosition = { x: e.touches[0].clientX, y: e.touches[0].clientY }
             stateRef.current.lastPosition = { ...stateRef.current.position }
+            setIsDragging(true)
 
             // If we are dragging (zoomed or locked), prevent default to stop browser scroll
             if ((currentScale > 1 || locked) && e.cancelable) {
@@ -160,17 +177,18 @@ const ZoomContainerInner = React.forwardRef<ZoomContainerRef, ZoomContainerProps
                 const deltaX = e.touches[0].clientX - stateRef.current.startDragPosition.x
                 const deltaY = e.touches[0].clientY - stateRef.current.startDragPosition.y
 
-                setPosition({
+                updatePosition({
                     x: stateRef.current.lastPosition.x + deltaX,
                     y: stateRef.current.lastPosition.y + deltaY
                 })
             }
         }
-    }, [disabled, updateScale])
+    }, [disabled, updatePosition, updateScale])
 
     const handleTouchEnd = useCallback(() => {
-        setIsDragging(false)
+        stateRef.current.isDragging = false
         stateRef.current.initialPinchDistance = null
+        setIsDragging(false)
     }, [])
 
     // -- Bind Listeners --
@@ -178,8 +196,7 @@ const ZoomContainerInner = React.forwardRef<ZoomContainerRef, ZoomContainerProps
         const el = containerRef.current
         if (!el) return
 
-        // We use non-passive listeners to be able to call preventDefault()
-        // We use non-passive listeners to be able to call preventDefault()
+        // Use non-passive listeners to allow preventDefault()
         // and capture: true to intercept events before they reach the flipbook
         const options = { passive: false, capture: true }
 
@@ -187,27 +204,67 @@ const ZoomContainerInner = React.forwardRef<ZoomContainerRef, ZoomContainerProps
         el.addEventListener('touchstart', handleTouchStart, options)
         el.addEventListener('touchmove', handleTouchMove, options)
         el.addEventListener('touchend', handleTouchEnd, options)
+        el.addEventListener('touchcancel', handleTouchEnd, options)
 
         return () => {
             el.removeEventListener('wheel', handleWheel, true)
             el.removeEventListener('touchstart', handleTouchStart, true)
             el.removeEventListener('touchmove', handleTouchMove, true)
             el.removeEventListener('touchend', handleTouchEnd, true)
+            el.removeEventListener('touchcancel', handleTouchEnd, true)
         }
     }, [handleWheel, handleTouchStart, handleTouchMove, handleTouchEnd])
+
+    // Window mouse drag tracking so cursor leaving container doesn't get stuck
+    useEffect(() => {
+        if (!isDragging) return
+
+        const handleWindowMouseMove = (e: MouseEvent) => {
+            if (!stateRef.current.isDragging) return
+            e.preventDefault()
+
+            const deltaX = e.clientX - stateRef.current.startDragPosition.x
+            const deltaY = e.clientY - stateRef.current.startDragPosition.y
+
+            updatePosition({
+                x: stateRef.current.lastPosition.x + deltaX,
+                y: stateRef.current.lastPosition.y + deltaY
+            })
+        }
+
+        const handleWindowMouseUp = () => {
+            if (stateRef.current.isDragging) {
+                stateRef.current.isDragging = false
+                setIsDragging(false)
+            }
+        }
+
+        window.addEventListener('mousemove', handleWindowMouseMove)
+        window.addEventListener('mouseup', handleWindowMouseUp)
+
+        return () => {
+            window.removeEventListener('mousemove', handleWindowMouseMove)
+            window.removeEventListener('mouseup', handleWindowMouseUp)
+        }
+    }, [isDragging, updatePosition])
 
     // Reset context
     useEffect(() => {
         if (disabled) {
+            stateRef.current.scale = 1
+            stateRef.current.position = { x: 0, y: 0 }
+            stateRef.current.isDragging = false
             setScale(1)
             setPosition({ x: 0, y: 0 })
+            setIsDragging(false)
             onZoomChange?.(1)
         }
     }, [disabled, onZoomChange])
 
-    // Auto-reset position if scale goes back to 1 (unless locked, we might want to keep it? No, reset is safer)
+    // Auto-reset position if scale goes back to 1
     useEffect(() => {
         if (scale === 1 && !locked) {
+            stateRef.current.position = { x: 0, y: 0 }
             setPosition({ x: 0, y: 0 })
         }
     }, [scale, locked])
@@ -215,55 +272,27 @@ const ZoomContainerInner = React.forwardRef<ZoomContainerRef, ZoomContainerProps
     const handleMouseDown = (e: React.MouseEvent) => {
         if (disabled) return
 
-        // If locked, we prevent default to stop page flip, but allow dragging logic below
-        if (locked) {
-            e.preventDefault()
-            e.stopPropagation()
-            // Continue to drag logic...
-        } else {
-            if (scale === 1) return
+        // If locked, prevent default to stop page flip, but allow dragging logic below
+        if (!locked && stateRef.current.scale === 1) {
+            return
         }
 
         // Prevent default for dragging
         e.preventDefault()
         e.stopPropagation()
 
-        setIsDragging(true)
+        stateRef.current.isDragging = true
         stateRef.current.startDragPosition = { x: e.clientX, y: e.clientY }
-        stateRef.current.lastPosition = { ...position }
-    }
-
-    const handleMouseMove = (e: React.MouseEvent) => {
-        if (!isDragging) return
-        e.preventDefault()
-        e.stopPropagation()
-
-        const deltaX = e.clientX - stateRef.current.startDragPosition.x
-        const deltaY = e.clientY - stateRef.current.startDragPosition.y
-
-        setPosition({
-            x: stateRef.current.lastPosition.x + deltaX,
-            y: stateRef.current.lastPosition.y + deltaY
-        })
-    }
-
-    const handleMouseUp = (e: React.MouseEvent) => {
-        if (isDragging) {
-            setIsDragging(false)
-            e.preventDefault()
-            e.stopPropagation()
-        }
+        stateRef.current.lastPosition = { ...stateRef.current.position }
+        setIsDragging(true)
     }
 
     return (
         <div
             ref={containerRef}
             className={`relative w-full h-full overflow-hidden ${locked || scale > 1 ? 'touch-none' : ''}`}
-            // Use Capture phase for Mouse events to intercept before children
+            // Use Capture phase for MouseDown to intercept before children
             onMouseDownCapture={handleMouseDown}
-            onMouseMoveCapture={handleMouseMove}
-            onMouseUpCapture={handleMouseUp}
-            onMouseLeave={handleMouseUp}
             style={{
                 cursor: scale > 1 || locked ? (isDragging ? 'grabbing' : 'grab') : 'auto'
             }}
@@ -278,9 +307,6 @@ const ZoomContainerInner = React.forwardRef<ZoomContainerRef, ZoomContainerProps
                     height: '100%',
                     backfaceVisibility: 'hidden',
                     perspective: 1000,
-                    // When locked, we still want to capture events on parent, but children shouldn't be interactable
-                    // But if we use Capture listeners on parent and stopPropagation, children won't receive them anyway.
-                    // So we can leave pointerEvents: auto on children.
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center'

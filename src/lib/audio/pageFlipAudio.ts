@@ -2,7 +2,8 @@
  * PageFlipAudioManager
  * Handles natural paper rustle sound effects using Web Audio API with:
  * - Dynamic pitch randomization (anti-machine-gun effect)
- * - Cached AudioBuffer in memory
+ * - Deferred AudioContext initialization until first user-initiated play()
+ * - Cached raw audio bytes / decoded AudioBuffer in memory
  * - Persistent mute state across sessions (localStorage)
  * - Observer pattern for mute state UI synchronization
  */
@@ -19,9 +20,12 @@ export class PageFlipAudioManager {
   private static instance: PageFlipAudioManager | null = null;
   private audioContext: AudioContext | null = null;
   private audioBuffer: AudioBuffer | null = null;
+  private rawAudioBytes: ArrayBuffer | null = null;
   private isMuted: boolean = false;
   private subscribers: Set<MuteListener> = new Set();
-  private loadPromise: Promise<AudioBuffer | null> | null = null;
+  private rawLoadPromise: Promise<ArrayBuffer | null> | null = null;
+  private decodePromise: Promise<AudioBuffer | null> | null = null;
+  private playRequestSeq: number = 0;
 
   constructor() {
     this.initMuteState();
@@ -68,36 +72,63 @@ export class PageFlipAudioManager {
   }
 
   /**
-   * Preloads and decodes page flip audio into memory.
-   * Loads /sounds/page-flip.opus without any fallback mechanism.
-   * If decoding or network fails, returns null (sound remains silent).
+   * Fetches and caches raw audio bytes without instantiating an AudioContext.
    */
-  public async preload(): Promise<AudioBuffer | null> {
-    if (this.audioBuffer) return this.audioBuffer;
-    if (this.loadPromise) return this.loadPromise;
+  private async fetchRawAudio(): Promise<ArrayBuffer | null> {
+    if (this.rawAudioBytes) return this.rawAudioBytes;
+    if (this.rawLoadPromise) return this.rawLoadPromise;
+    if (typeof fetch === 'undefined') return null;
 
-    this.loadPromise = (async () => {
-      const ctx = this.getAudioContext();
-      if (!ctx || typeof fetch === 'undefined') return null;
-
+    this.rawLoadPromise = (async () => {
       try {
         const response = await fetch(SOUND_URL);
         if (!response.ok) {
           return null;
         }
-        const arrayBuffer = await response.arrayBuffer();
-        this.audioBuffer = await ctx.decodeAudioData(arrayBuffer);
-        return this.audioBuffer;
+        this.rawAudioBytes = await response.arrayBuffer();
+        return this.rawAudioBytes;
       } catch {
-        // Fallback mekanizması kaldırıldı: Yüklenemezse veya decode edilemezse sessiz kalır
-        this.audioBuffer = null;
+        this.rawAudioBytes = null;
         return null;
       } finally {
-        this.loadPromise = null;
+        this.rawLoadPromise = null;
       }
     })();
 
-    return this.loadPromise;
+    return this.rawLoadPromise;
+  }
+
+  /**
+   * Preloads /sounds/page-flip.opus raw bytes into memory without creating AudioContext.
+   * AudioContext creation and decodeAudioData are deferred until the first user-initiated play().
+   */
+  public async preload(): Promise<AudioBuffer | null> {
+    if (this.audioBuffer) return this.audioBuffer;
+    await this.fetchRawAudio();
+    return this.audioBuffer;
+  }
+
+  private async ensureDecodedBuffer(ctx: AudioContext): Promise<AudioBuffer | null> {
+    if (this.audioBuffer) return this.audioBuffer;
+    if (this.decodePromise) return this.decodePromise;
+
+    this.decodePromise = (async () => {
+      const bytes = await this.fetchRawAudio();
+      if (!bytes) return null;
+
+      try {
+        this.audioBuffer = await ctx.decodeAudioData(bytes.slice(0));
+        this.rawAudioBytes = null;
+        return this.audioBuffer;
+      } catch {
+        this.audioBuffer = null;
+        return null;
+      } finally {
+        this.decodePromise = null;
+      }
+    })();
+
+    return this.decodePromise;
   }
 
   /**
@@ -109,9 +140,12 @@ export class PageFlipAudioManager {
 
   /**
    * Plays the page flip sound effect with pitch randomization and volume control.
+   * Coalesces multiple queued play() calls made while audio is resuming/decoding into a single latest sound.
    */
   public async play(): Promise<void> {
     if (this.isMuted) return;
+
+    const requestSeq = ++this.playRequestSeq;
 
     const ctx = this.getAudioContext();
     if (!ctx) return;
@@ -127,8 +161,12 @@ export class PageFlipAudioManager {
 
     let buffer = this.audioBuffer;
     if (!buffer) {
-      buffer = await this.preload();
+      buffer = await this.ensureDecodedBuffer(ctx);
       if (!buffer) return;
+    }
+
+    if (requestSeq !== this.playRequestSeq || this.isMuted) {
+      return;
     }
 
     try {
@@ -145,6 +183,21 @@ export class PageFlipAudioManager {
       source.start(0);
     } catch {
       // Audio playback errors should never disrupt reader interaction
+    }
+  }
+
+  /**
+   * Suspends the active AudioContext when leaving the reader to free audio hardware resources.
+   */
+  public async suspend(): Promise<void> {
+    if (!this.audioContext || this.audioContext.state !== 'running') {
+      return;
+    }
+
+    try {
+      await this.audioContext.suspend();
+    } catch {
+      // Ignore suspend failures
     }
   }
 

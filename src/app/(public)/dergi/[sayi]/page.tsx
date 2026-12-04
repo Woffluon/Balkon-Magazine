@@ -1,4 +1,3 @@
-import { headers } from 'next/headers'
 import { FlipbookViewerErrorBoundary } from '@/components/FlipbookViewerErrorBoundary'
 import { createPublicClient } from '@/lib/supabase/server'
 import { notFound } from 'next/navigation'
@@ -59,7 +58,6 @@ export async function generateStaticParams() {
 export default async function DergiPage({ params }: { params: Promise<{ sayi: string }> }) {
   const supabase = createPublicClient()
   const { sayi: sayiStr } = await params
-  const nonce = (await headers()).get('x-nonce') ?? undefined
 
   // Validate URL parameter
   const sayi = validatePageNumber(sayiStr)
@@ -145,7 +143,7 @@ export default async function DergiPage({ params }: { params: Promise<{ sayi: st
     const sorted = sortFilesByNumber(files)
 
     imageUrls = sorted.map((f) => storageService.getPublicUrl(`${sayi}/pages/${f.name}`))
-  } else if (!magazine.pdf_url && magazine.cover_image_url) {
+  } else if (magazine.cover_image_url) {
     // Fallback to cover image if no pages found
     imageUrls = [storageService.getPublicUrl(magazine.cover_image_url)]
   }
@@ -196,17 +194,13 @@ export default async function DergiPage({ params }: { params: Promise<{ sayi: st
     <main className="immersive-reader-container">
       {/* JSON-LD Structured Data for SEO */}
       <script
-        nonce={nonce}
         type="application/ld+json"
-      >
-        {escapeJsonLd(structuredData)}
-      </script>
+        dangerouslySetInnerHTML={{ __html: escapeJsonLd(structuredData) }}
+      />
       <script
-        nonce={nonce}
         type="application/ld+json"
-      >
-        {escapeJsonLd(breadcrumbData)}
-      </script>
+        dangerouslySetInnerHTML={{ __html: escapeJsonLd(breadcrumbData) }}
+      />
 
       {/* Minimalistic Floating Header */}
       <header className="fixed top-0 left-0 w-full z-50 p-4 sm:p-6 pointer-events-none">

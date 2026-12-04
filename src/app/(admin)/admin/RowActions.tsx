@@ -140,6 +140,8 @@ export function RowActions({
     const formData = new FormData()
     formData.set('id', id)
     formData.set('issue_number', String(issue))
+    formData.set('version', String(version))
+    formData.set('version', String(version))
 
     startTransition(async () => {
       await handleServerActionResult(

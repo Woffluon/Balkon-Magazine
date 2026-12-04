@@ -7,7 +7,6 @@ import { ErrorHandler } from '@/lib/errors/errorHandler'
 import { ProcessingError, ValidationError } from '@/lib/errors/AppError'
 import { executeAsyncOperation, createStandardizedPromise } from '@/lib/utils/asyncPatterns'
 import { TypeGuards, ValidationHelpers } from '@/lib/guards/runtimeTypeGuards'
-import { APP_CONFIG } from '@/lib/config/app-config'
 
 /**
  * Processed PDF result interface
@@ -150,7 +149,7 @@ export function usePDFProcessor(): UsePDFProcessorReturn {
             }
           },
           {
-            timeout: APP_CONFIG.system.performance.maxExecutionTime,
+            timeout: 30_000,
             context: {
               hook: 'usePDFProcessor',
               operation: 'canvasToBlob',
@@ -266,34 +265,60 @@ export function usePDFProcessor(): UsePDFProcessorReturn {
 
             // 4. Concurrency pool limiting concurrent page rendering to 3
             const limit = 3
-            const executing: Promise<void>[] = []
-            
+            const executing = new Set<Promise<void>>()
+            let firstError: unknown = null
+
             for (let pageNumber = 1; pageNumber <= numPages; pageNumber++) {
-              const p = renderTask(pageNumber)
-              executing.push(p)
-              
-              if (executing.length >= limit) {
-                // Wait for the fastest task to complete before starting next one
-                await Promise.race(executing.map(pRef => pRef.catch(() => {})))
-                // Clean up references to completed promises in list
-                // (Using index filter of resolving promises)
+              if (firstError !== null) {
+                break
               }
-              
-              // Evict finished promises
-              p.then(() => {
-                const idx = executing.indexOf(p)
-                if (idx > -1) executing.splice(idx, 1)
-              }).catch(() => {
-                const idx = executing.indexOf(p)
-                if (idx > -1) executing.splice(idx, 1)
-              })
+
+              const p = renderTask(pageNumber)
+                .catch((taskError) => {
+                  if (firstError === null) {
+                    firstError = taskError
+                  }
+                })
+                .finally(() => {
+                  executing.delete(p)
+                })
+
+              executing.add(p)
+
+              if (executing.size >= limit) {
+                await Promise.race(executing)
+              }
             }
-            
+
             // Wait for all remaining active rendering tasks
             await Promise.all(executing)
 
+            if (firstError !== null) {
+              if (firstError instanceof ProcessingError) {
+                throw firstError
+              }
+              throw new ProcessingError(
+                `PDF page rendering failed: ${firstError instanceof Error ? firstError.message : String(firstError)}`,
+                'pdf_processing',
+                'PDF sayfaları işlenirken bir hata oluştu. Lütfen tekrar deneyin.',
+                false,
+                { originalError: firstError }
+              )
+            }
+
+            const renderedPages = pages.filter(Boolean)
+            if (renderedPages.length !== numPages) {
+              throw new ProcessingError(
+                `PDF page count mismatch: expected ${numPages}, got ${renderedPages.length}`,
+                'pdf_processing',
+                'PDF sayfalarının tamamı işlenemedi. Lütfen tekrar deneyin.',
+                false,
+                { expectedPages: numPages, actualPages: renderedPages.length }
+              )
+            }
+
             return {
-              pages: pages.filter(Boolean),
+              pages: renderedPages,
               totalPages: numPages
             }
           },
@@ -317,7 +342,7 @@ export function usePDFProcessor(): UsePDFProcessorReturn {
       } finally {
         if (pdfDocRef.current) {
           try {
-            pdfDocRef.current.destroy()
+            await pdfDocRef.current.destroy()
             pdfDocRef.current = null
           } catch (cleanupError) {
             logger.warn('PDF document cleanup failed', {

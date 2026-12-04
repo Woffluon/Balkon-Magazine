@@ -170,8 +170,8 @@ export class StorageService {
       const directories: string[] = []
       
       for (const item of data ?? []) {
-        // IStorageService returning { name: '...', id: '...' | null }
-        const fullPath = prefix ? `${prefix}/${item.name}` : item.name
+        // IStorageService returning { name: '...', id: '...' | null, path: '...' }
+        const fullPath = item.path || (prefix ? `${prefix}/${item.name}` : item.name)
         
         if (item.id) {
           // It's a file

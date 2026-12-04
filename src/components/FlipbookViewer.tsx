@@ -30,7 +30,14 @@ import { useReaderEngagement } from '@/hooks/useReaderEngagement'
 
 const SafeFlipBook = dynamic(() => import('react-pageflip'), {
   ssr: false,
-  loading: () => <div className={`h-[${APP_CONFIG.magazine.viewport.loadingHeight}px] flex items-center justify-center text-sm text-muted-foreground`}>Yükleniyor...</div>,
+  loading: () => (
+    <div
+      style={{ height: APP_CONFIG.magazine.viewport.loadingHeight }}
+      className="flex items-center justify-center text-sm text-muted-foreground"
+    >
+      Yükleniyor...
+    </div>
+  ),
 })
 
 interface FlipbookViewerProps {
@@ -172,12 +179,19 @@ export default React.memo(function FlipbookViewer({ imageUrls, magazineId = 'def
     return () => {
       try {
         activePageFlipRef.current?.getUI?.()?.removeHandlers?.()
+        activePageFlipRef.current?.destroy?.()
       } catch {
         // Ignore cleanup errors if instance already torn down
       }
       activePageFlipRef.current = null
     }
   }, [isMobile])
+
+  useEffect(() => {
+    return () => {
+      pageFlipAudio.suspend().catch(() => {})
+    }
+  }, [])
 
   // Sync pageFlip layout and boxWidth on container resize, F11 fullscreen, and F12/visualViewport changes
   const hasPages = pages.length > 0
@@ -283,21 +297,22 @@ export default React.memo(function FlipbookViewer({ imageUrls, magazineId = 'def
   useEffect(() => {
     if (pages.length === 0) return
 
-    let isCancelled = false
+    const abortController = new AbortController()
     let timeoutId: ReturnType<typeof setTimeout> | null = null
     const rafId = requestAnimationFrame(() => {
       timeoutId = setTimeout(() => {
-        if (isCancelled) return
+        if (abortController.signal.aborted) return
         prefetchSlidingWindow(pages, currentPage, {
           ahead: PAGES_AHEAD,
           behind: PAGES_BEHIND,
           concurrency: FLIPBOOK_PRELOAD.DECODE_CONCURRENCY,
+          signal: abortController.signal,
         }).catch(() => {})
       }, 120)
     })
 
     return () => {
-      isCancelled = true
+      abortController.abort()
       cancelAnimationFrame(rafId)
       if (timeoutId !== null) {
         clearTimeout(timeoutId)
@@ -344,7 +359,6 @@ export default React.memo(function FlipbookViewer({ imageUrls, magazineId = 'def
 
     try {
       triggerDynamicFlipSpeed()
-      windowStore.setPage(targetPageIndex)
       const pageFlipInstance = bookRef.current.pageFlip()
       if (!pageFlipInstance) {
         throw new Error('pageFlip instance is not available')
@@ -358,13 +372,25 @@ export default React.memo(function FlipbookViewer({ imageUrls, magazineId = 'def
         error: error instanceof Error ? error.message : String(error)
       })
     }
-  }, [triggerDynamicFlipSpeed, windowStore])
+  }, [triggerDynamicFlipSpeed])
 
   // Keyboard Navigation
   useEffect(() => {
     const handleKeyboardNavigation = (keyboardEvent: KeyboardEvent) => {
       if (!bookRef.current) return
-      if (isLocked) return
+      if (isLocked || zoomLevel > 1) return
+      if (keyboardEvent.altKey || keyboardEvent.ctrlKey || keyboardEvent.metaKey) return
+
+      const target = keyboardEvent.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
 
       try {
         if (keyboardEvent.key === 'ArrowRight') {
@@ -380,7 +406,7 @@ export default React.memo(function FlipbookViewer({ imageUrls, magazineId = 'def
     }
     window.addEventListener('keydown', handleKeyboardNavigation)
     return () => window.removeEventListener('keydown', handleKeyboardNavigation)
-  }, [pages.length, isLocked, triggerDynamicFlipSpeed])
+  }, [pages.length, isLocked, zoomLevel, triggerDynamicFlipSpeed])
 
   const pageElements = useMemo(
     () =>

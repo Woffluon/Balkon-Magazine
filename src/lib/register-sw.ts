@@ -7,7 +7,7 @@ export function registerServiceWorker() {
   if (typeof window === 'undefined') return
 
   if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
+    const register = () => {
       navigator.serviceWorker
         .register('/sw.js')
         .then((registration) => {
@@ -22,7 +22,13 @@ export function registerServiceWorker() {
             error: error instanceof Error ? error.message : String(error),
           })
         })
-    })
+    }
+
+    if (document.readyState === 'complete') {
+      register()
+    } else {
+      window.addEventListener('load', register, { once: true })
+    }
   } else {
     logger.debug('Service Worker not supported in this browser', {
       component: 'register-sw',

@@ -10,11 +10,23 @@ const httpUrl = z
   .string()
   .url('Geçerli bir bağlantı adresi girin.')
   .refine((value) => {
-    const protocol = new URL(value).protocol
-    return protocol === 'http:' || protocol === 'https:'
+    try {
+      const protocol = new URL(value).protocol
+      return protocol === 'http:' || protocol === 'https:'
+    } catch {
+      return false
+    }
   }, 'Bağlantı adresi http:// veya https:// ile başlamalıdır.')
 
+const coverStoragePath = z
+  .string()
+  .regex(
+    /^\d+\/[a-zA-Z0-9_-]+\.(?:webp|png|jpe?g)$/i,
+    'Geçerli bir kapak görseli yolu veya bağlantısı girin.'
+  )
+
 const urlOrEmpty = httpUrl.optional().or(z.literal(''))
+const coverUrlOrPathOrEmpty = z.union([httpUrl, coverStoragePath]).optional().or(z.literal(''))
 
 /**
  * Zod schema for magazine input validation
@@ -28,6 +40,7 @@ export const MagazineInputSchema = z.object({
     .regex(TURKISH_TITLE_REGEX, t('validation.titleCharset')),
 
   issue_number: z
+    .coerce
     .number()
     .int(t('validation.issueRange'))
     .positive(t('validation.issueRange'))
@@ -40,9 +53,10 @@ export const MagazineInputSchema = z.object({
 
   pdf_url: urlOrEmpty,
 
-  cover_image_url: urlOrEmpty,
+  cover_image_url: coverUrlOrPathOrEmpty,
 
   page_count: z
+    .coerce
     .number()
     .int('Sayfa sayısı tam sayı olmalıdır.')
     .positive('Sayfa sayısı pozitif bir tam sayı olmalıdır.')
@@ -57,8 +71,8 @@ export const MagazineInputSchema = z.object({
  */
 export const MagazineRenameSchema = z.object({
   id: z.string().uuid('Geçersiz kayıt kimliği.'),
-  old_issue: z.number().int().positive(t('validation.issueRange')),
-  new_issue: z.number().int().positive(t('validation.issueRange')).max(9999, t('validation.issueRange')),
+  old_issue: z.coerce.number().int().positive(t('validation.issueRange')),
+  new_issue: z.coerce.number().int().positive(t('validation.issueRange')).max(9999, t('validation.issueRange')),
   new_title: z
     .string()
     .trim()
@@ -66,7 +80,7 @@ export const MagazineRenameSchema = z.object({
     .max(200, t('validation.titleMax'))
     .regex(TURKISH_TITLE_REGEX, t('validation.titleCharset'))
     .optional(),
-  version: z.number().int().nonnegative('Sürüm numarası negatif olamaz.'),
+  version: z.coerce.number().int().nonnegative('Sürüm numarası negatif olamaz.'),
 })
 
 /**
@@ -74,35 +88,38 @@ export const MagazineRenameSchema = z.object({
  */
 export const MagazineDeleteSchema = z.object({
   id: z.string().uuid('Geçersiz kayıt kimliği.'),
-  issue_number: z.number().int().positive(t('validation.issueRange')),
+  issue_number: z.coerce.number().int().positive(t('validation.issueRange')),
+  version: z.coerce.number().int().nonnegative('Sürüm numarası negatif olamaz.').optional(),
 })
 
 /**
  * Legacy schema for creating a new magazine
  */
 export const createMagazineSchema = MagazineSchema.extend({
-  cover_image_url: httpUrl.optional().or(z.literal('')),
+  cover_image_url: coverUrlOrPathOrEmpty,
   pdf_url: httpUrl.optional().or(z.literal('')),
   page_count: z
+    .coerce
     .number()
     .int('Sayfa sayısı tam sayı olmalıdır.')
     .positive('Sayfa sayısı pozitif bir tam sayı olmalıdır.')
     .optional(),
-  is_published: z.boolean().default(true),
+  is_published: z.union([z.boolean(), z.stringbool()]).default(true),
 })
 
 /**
  * Legacy schema for updating an existing magazine
  */
 export const updateMagazineSchema = MagazineSchema.partial().extend({
-  cover_image_url: httpUrl.optional().or(z.literal('')),
+  cover_image_url: coverUrlOrPathOrEmpty,
   pdf_url: httpUrl.optional().or(z.literal('')),
   page_count: z
+    .coerce
     .number()
     .int('Sayfa sayısı tam sayı olmalıdır.')
     .positive('Sayfa sayısı pozitif bir tam sayı olmalıdır.')
     .optional(),
-  is_published: z.boolean().optional(),
+  is_published: z.union([z.boolean(), z.stringbool()]).optional(),
 })
 
 /**
@@ -110,7 +127,8 @@ export const updateMagazineSchema = MagazineSchema.partial().extend({
  */
 export const deleteMagazineSchema = z.object({
   id: UUIDSchema,
-  issue_number: z.number().int().positive(t('validation.issueRange')),
+  issue_number: z.coerce.number().int().positive(t('validation.issueRange')),
+  version: z.coerce.number().int().nonnegative('Sürüm numarası negatif olamaz.').optional(),
 })
 
 /**
@@ -118,8 +136,8 @@ export const deleteMagazineSchema = z.object({
  */
 export const renameMagazineSchema = z.object({
   id: UUIDSchema,
-  old_issue: z.number().int().positive(t('validation.issueRange')),
-  new_issue: z.number().int().positive(t('validation.issueRange')).max(9999, t('validation.issueRange')),
+  old_issue: z.coerce.number().int().positive(t('validation.issueRange')),
+  new_issue: z.coerce.number().int().positive(t('validation.issueRange')).max(9999, t('validation.issueRange')),
   new_title: z
     .string()
     .trim()

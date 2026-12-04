@@ -1,13 +1,12 @@
+import * as Sentry from '@sentry/nextjs'
 import { logger } from '@/lib/services/Logger'
+import { getUserAgentFamily } from '@/lib/sentry/scrubPII'
 
 /**
  * Global Error Handler
- * 
+ *
  * Catches unhandled errors and promise rejections at the application level
  * and logs them to the Logger service for monitoring and debugging.
- * 
- * This provides a safety net for errors that escape try-catch blocks
- * and error boundaries.
  */
 export class GlobalErrorHandler {
   private isInitialized = false
@@ -17,18 +16,15 @@ export class GlobalErrorHandler {
    * Should be called once when the application starts
    */
   initialize(): void {
-    // Prevent double initialization
     if (this.isInitialized) {
       logger.warn('GlobalErrorHandler already initialized')
       return
     }
 
-    // Only initialize in browser environment
     if (typeof window === 'undefined') {
       return
     }
 
-    // Register error handlers
     window.addEventListener('error', this.handleError)
     window.addEventListener('unhandledrejection', this.handleRejection)
 
@@ -38,7 +34,6 @@ export class GlobalErrorHandler {
 
   /**
    * Clean up global error handlers
-   * Should be called when the application unmounts (e.g., in tests)
    */
   cleanup(): void {
     if (typeof window === 'undefined') {
@@ -57,9 +52,14 @@ export class GlobalErrorHandler {
    */
   private handleError = (event: ErrorEvent): void => {
     const { message, filename, lineno, colno, error } = event
+    const resolvedMessage =
+      error instanceof Error && error.message
+        ? error.message
+        : message || 'Unknown uncaught error'
 
-    logger.error('Uncaught error', {
-      message,
+    logger.error(`Uncaught error: ${resolvedMessage}`, {
+      skipSentry: Boolean(Sentry.getClient()),
+      error: error instanceof Error ? error : undefined,
       filename: this.stripUrlDetails(filename),
       lineno,
       colno,
@@ -67,11 +67,8 @@ export class GlobalErrorHandler {
       errorName: error?.name,
       errorMessage: error?.message,
       pathname: window.location.pathname,
-      userAgentFamily: this.getUserAgentFamily(navigator.userAgent),
+      userAgentFamily: getUserAgentFamily(navigator.userAgent),
     })
-
-    // Don't prevent default behavior - let the browser handle it too
-    // This ensures errors still appear in the console
   }
 
   /**
@@ -79,17 +76,19 @@ export class GlobalErrorHandler {
    */
   private handleRejection = (event: PromiseRejectionEvent): void => {
     const { reason } = event
-
-    // Extract error information
     const errorInfo = this.extractErrorInfo(reason)
+    const resolvedMessage =
+      typeof errorInfo.message === 'string' && errorInfo.message
+        ? errorInfo.message
+        : 'Unknown rejection'
 
-    logger.error('Unhandled promise rejection', {
+    logger.error(`Unhandled promise rejection: ${resolvedMessage}`, {
+      skipSentry: Boolean(Sentry.getClient()),
+      error: reason instanceof Error ? reason : undefined,
       ...errorInfo,
       pathname: window.location.pathname,
-      userAgentFamily: this.getUserAgentFamily(navigator.userAgent),
+      userAgentFamily: getUserAgentFamily(navigator.userAgent),
     })
-
-    // Don't prevent default behavior - let the browser handle it too
   }
 
   /**
@@ -124,28 +123,14 @@ export class GlobalErrorHandler {
   }
 
   private stripUrlDetails(value: string): string {
+    if (!value) return ''
     try {
-      const url = new URL(value)
+      const url = new URL(value, 'http://localhost')
       return url.pathname
     } catch {
       return value
     }
   }
-
-  private getUserAgentFamily(userAgent: string): string {
-    const normalized = userAgent.toLowerCase()
-
-    if (normalized.includes('iphone') || normalized.includes('android mobile')) {
-      return 'mobile'
-    }
-
-    if (normalized.includes('ipad') || normalized.includes('tablet') || normalized.includes('android')) {
-      return 'tablet'
-    }
-
-    return 'desktop'
-  }
 }
 
-// Export singleton instance
 export const globalErrorHandler = new GlobalErrorHandler()

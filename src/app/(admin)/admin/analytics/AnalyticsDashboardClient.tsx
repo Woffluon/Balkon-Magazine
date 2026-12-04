@@ -1,6 +1,6 @@
 'use client'
 
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'motion/react'
 import {
   BarChart3,
@@ -86,43 +86,52 @@ export function AnalyticsDashboardClient({
   const [pageAnalyticsLoading, setPageAnalyticsLoading] = useState(false)
 
   const shouldReduceMotion = useReducedMotion()
-
-  const fetchPageAnalytics = async (magId: string, daysVal: number) => {
-    if (magId === 'all') {
-      setPageAnalytics([])
-      return
-    }
-    setPageAnalyticsLoading(true)
-    try {
-      const result = await getPageAnalytics(magId, daysVal)
-      if (result.success) {
-        setPageAnalytics(result.data)
-      } else {
-        toast.error(t('errors.pageAnalyticsLoadFailed'))
-      }
-    } catch {
-      toast.error(t('errors.pageAnalyticsLoadFailed'))
-    } finally {
-      setPageAnalyticsLoading(false)
-    }
-  }
+  const requestIdRef = useRef(0)
 
   const handleFilterChange = async (newDays: number, newMagId: string) => {
+    const currentRequestId = ++requestIdRef.current
     setLoading(true)
+
+    if (newMagId === 'all') {
+      setPageAnalytics([])
+      setPageAnalyticsLoading(false)
+    } else {
+      setPageAnalyticsLoading(true)
+    }
+
     try {
       const magParam = newMagId === 'all' ? null : newMagId
-      const result = await getAnalyticsDashboardData(newDays, magParam)
-      if (result.success) {
-        setData(result.data)
+      const [dashboardResult, pageResult] = await Promise.all([
+        getAnalyticsDashboardData(newDays, magParam),
+        newMagId === 'all' ? Promise.resolve(null) : getPageAnalytics(newMagId, newDays),
+      ])
+
+      if (currentRequestId !== requestIdRef.current) {
+        return
+      }
+
+      if (dashboardResult.success) {
+        setData(dashboardResult.data)
       } else {
         toast.error(t('errors.analyticsLoadFailed'))
       }
 
-      await fetchPageAnalytics(newMagId, newDays)
+      if (pageResult !== null) {
+        if (pageResult.success) {
+          setPageAnalytics(pageResult.data)
+        } else {
+          toast.error(t('errors.pageAnalyticsLoadFailed'))
+        }
+      }
     } catch {
-      toast.error(t('errors.analyticsLoadFailed'))
+      if (currentRequestId === requestIdRef.current) {
+        toast.error(t('errors.analyticsLoadFailed'))
+      }
     } finally {
-      setLoading(false)
+      if (currentRequestId === requestIdRef.current) {
+        setLoading(false)
+        setPageAnalyticsLoading(false)
+      }
     }
   }
 

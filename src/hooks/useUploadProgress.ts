@@ -87,18 +87,7 @@ export function useUploadProgress() {
       timestamp: new Date().toISOString(),
     }
 
-    setLogs((previousLogs) => {
-      const updatedLogs = [...previousLogs, entry]
-
-      queueMicrotask(() => {
-        const el = document.getElementById('upload-logs')
-        if (el) {
-          el.scrollTop = el.scrollHeight
-        }
-      })
-
-      return updatedLogs
-    })
+    setLogs((previousLogs) => [...previousLogs, entry])
   }, [])
 
   const clearLogs = useCallback(() => setLogs([]), [])

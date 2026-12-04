@@ -8,7 +8,6 @@ import { t } from '@/lib/i18n'
 import { SupabaseMagazineRepository } from '@/lib/repositories/SupabaseMagazineRepository'
 import { requireAdmin } from '@/lib/services/authorization'
 import { logger } from '@/lib/services/Logger'
-import { getAuthenticatedClient } from '@/lib/supabase/server'
 import type { Magazine } from '@/types/magazine'
 import { AdminDashboardClient } from './AdminDashboardClient'
 
@@ -32,8 +31,7 @@ export default async function AdminDashboard() {
     throw error
   }
 
-  const supabase = await getAuthenticatedClient()
-  const userEmail = authContext.userEmail
+  const { supabase, userEmail } = authContext
   const magazineRepository = new SupabaseMagazineRepository(supabase)
 
   let result: Result<Magazine[]>

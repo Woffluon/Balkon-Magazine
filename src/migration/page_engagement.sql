@@ -23,11 +23,18 @@ ALTER TABLE public.page_engagement ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS "Anyone can insert page engagement" ON public.page_engagement;
 DROP POLICY IF EXISTS "Admins can view all page engagement records" ON public.page_engagement;
 
--- Policy 1: Anyone can insert page engagement records (from public flipbook viewer)
+-- Policy 1: Anyone can insert page engagement records for published magazines
 CREATE POLICY "Anyone can insert page engagement"
   ON public.page_engagement
   FOR INSERT
-  WITH CHECK (true);
+  WITH CHECK (
+    EXISTS (
+      SELECT 1
+      FROM public.magazines m
+      WHERE m.id = magazine_id
+        AND m.is_published = TRUE
+    )
+  );
 
 -- Policy 2: Only admins can view page engagement records
 CREATE POLICY "Admins can view all page engagement records"
@@ -70,8 +77,11 @@ BEGIN
         ROUND(AVG(pe.duration_seconds), 2)::DOUBLE PRECISION AS average_duration_seconds
     FROM public.page_engagement pe
     WHERE pe.magazine_id = p_magazine_id
-      AND pe.created_at >= (NOW() - (p_days || ' days')::INTERVAL)
+      AND pe.created_at >= (NOW() - make_interval(days => p_days))
     GROUP BY pe.page_number
     ORDER BY pe.page_number ASC;
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.get_page_analytics(UUID, INT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.get_page_analytics(UUID, INT) TO authenticated;

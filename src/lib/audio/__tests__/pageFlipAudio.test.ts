@@ -164,4 +164,137 @@ describe('PageFlipAudioManager', () => {
       global.fetch = originalFetch;
     }
   });
+
+  it('does not create AudioContext during preload() and defers decoding until play()', async () => {
+    const manager = PageFlipAudioManager.getInstance();
+    const originalFetch = global.fetch;
+    let audioContextCreatedCount = 0;
+    let decodeCallCount = 0;
+    let startCallCount = 0;
+
+    class MockAudioContext {
+      state: AudioContextState = 'running';
+      destination = {} as AudioDestinationNode;
+
+      constructor() {
+        audioContextCreatedCount++;
+      }
+
+      async decodeAudioData(bytes: ArrayBuffer) {
+        decodeCallCount++;
+        assert.equal(bytes.byteLength, 4);
+        return {} as AudioBuffer;
+      }
+
+      createBufferSource() {
+        return {
+          buffer: null,
+          playbackRate: { value: 1 },
+          connect: () => {},
+          start: () => {
+            startCallCount++;
+          },
+        } as unknown as AudioBufferSourceNode;
+      }
+
+      createGain() {
+        return {
+          gain: { value: 1 },
+          connect: () => {},
+        } as unknown as GainNode;
+      }
+
+      async suspend() {
+        this.state = 'suspended';
+      }
+
+      async resume() {
+        this.state = 'running';
+      }
+    }
+
+    (global.window as unknown as { AudioContext: typeof AudioContext }).AudioContext =
+      MockAudioContext as unknown as typeof AudioContext;
+
+    try {
+      global.fetch = (async () =>
+        ({
+          ok: true,
+          arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+        }) as unknown as Response) as typeof fetch;
+
+      await manager.preload();
+      assert.equal(audioContextCreatedCount, 0);
+      assert.equal(decodeCallCount, 0);
+
+      await manager.play();
+      assert.equal(audioContextCreatedCount, 1);
+      assert.equal(decodeCallCount, 1);
+      assert.equal(startCallCount, 1);
+
+      await manager.suspend();
+      assert.equal(manager.getAudioContext()?.state, 'suspended');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('coalesces concurrent play() calls queued while audio is decoding into a single playback', async () => {
+    const manager = PageFlipAudioManager.getInstance();
+    const originalFetch = global.fetch;
+    let startCallCount = 0;
+    let resolveDecode!: (buf: AudioBuffer) => void;
+
+    class MockAudioContext {
+      state: AudioContextState = 'running';
+      destination = {} as AudioDestinationNode;
+
+      decodeAudioData() {
+        return new Promise<AudioBuffer>((resolve) => {
+          resolveDecode = resolve;
+        });
+      }
+
+      createBufferSource() {
+        return {
+          buffer: null,
+          playbackRate: { value: 1 },
+          connect: () => {},
+          start: () => {
+            startCallCount++;
+          },
+        } as unknown as AudioBufferSourceNode;
+      }
+
+      createGain() {
+        return {
+          gain: { value: 1 },
+          connect: () => {},
+        } as unknown as GainNode;
+      }
+    }
+
+    (global.window as unknown as { AudioContext: typeof AudioContext }).AudioContext =
+      MockAudioContext as unknown as typeof AudioContext;
+
+    try {
+      global.fetch = (async () =>
+        ({
+          ok: true,
+          arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+        }) as unknown as Response) as typeof fetch;
+
+      const p1 = manager.play();
+      const p2 = manager.play();
+      const p3 = manager.play();
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      resolveDecode({} as AudioBuffer);
+      await Promise.all([p1, p2, p3]);
+
+      assert.equal(startCallCount, 1);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
 });

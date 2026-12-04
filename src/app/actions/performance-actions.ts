@@ -1,6 +1,7 @@
 'use server'
 
-import { getAuthenticatedClient } from '@/lib/supabase/server'
+import { unstable_rethrow } from 'next/navigation'
+import { z } from 'zod'
 import { logger } from '@/lib/services/Logger'
 import { requireAdmin } from '@/lib/services/authorization'
 import { getErrorEntry } from '@/lib/constants/errorCatalog'
@@ -35,8 +36,10 @@ const BUDGETS = {
   CLS: { limit: 0.1, unit: '' },
   FCP: { limit: 1800, unit: 'ms' },
   TTFB: { limit: 800, unit: 'ms' },
-  INP: { limit: 200, unit: 'ms' }
+  INP: { limit: 200, unit: 'ms' },
 }
+
+const PerformanceDaysSchema = z.number().int().min(1).max(365)
 
 /**
  * Calculates a specific percentile from an array of numbers
@@ -56,13 +59,22 @@ function getPercentile(values: number[], percentile: number): number {
  */
 export async function getPerformanceDashboardData(days: number = 7): Promise<MetricAggregationResult> {
   try {
-    // 1. Authorize admin
-    await requireAdmin()
-    const supabase = await getAuthenticatedClient()
+    const { supabase } = await requireAdmin()
 
-    const dateLimit = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString()
+    const parsedDays = PerformanceDaysSchema.safeParse(days)
+    if (!parsedDays.success) {
+      return {
+        success: false,
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'Geçersiz zaman aralığı.',
+        },
+      }
+    }
 
-    // 2. Fetch metrics
+    const timeframeDays = parsedDays.data
+    const dateLimit = new Date(Date.now() - timeframeDays * 24 * 60 * 60 * 1000).toISOString()
+
     const { data: metrics, error } = await supabase
       .from('performance_metrics')
       .select('name, value, created_at')
@@ -73,14 +85,14 @@ export async function getPerformanceDashboardData(days: number = 7): Promise<Met
       logger.error('Failed to query performance metrics from Supabase', {
         component: 'performance-actions',
         error: error.message,
-        timeframeDays: days
+        timeframeDays,
       })
       return {
         success: false,
         error: {
           code: 'DATABASE_ERROR',
-          message: getErrorEntry('DATABASE_FETCH_FAILED').userMessage
-        }
+          message: getErrorEntry('DATABASE_FETCH_FAILED').userMessage,
+        },
       }
     }
 
@@ -90,12 +102,11 @@ export async function getPerformanceDashboardData(days: number = 7): Promise<Met
         data: {
           stats: [],
           totalCount: 0,
-          timeframeDays: days
-        }
+          timeframeDays,
+        },
       }
     }
 
-    // 3. Group by metric name
     const grouped: Record<string, number[]> = {}
     metrics.forEach((metric) => {
       if (!grouped[metric.name]) {
@@ -104,7 +115,6 @@ export async function getPerformanceDashboardData(days: number = 7): Promise<Met
       grouped[metric.name].push(metric.value)
     })
 
-    // 4. Calculate statistics
     const stats: PerformanceStats[] = Object.keys(grouped).map((name) => {
       const values = grouped[name]
       const count = values.length
@@ -117,11 +127,11 @@ export async function getPerformanceDashboardData(days: number = 7): Promise<Met
         metric: name,
         count,
         avg,
-        p50: getPercentile(values, 0.50),
+        p50: getPercentile(values, 0.5),
         p75: getPercentile(values, 0.75),
         p95: getPercentile(values, 0.95),
         budget: budgetInfo.limit,
-        unit: budgetInfo.unit
+        unit: budgetInfo.unit,
       }
     })
 
@@ -130,24 +140,25 @@ export async function getPerformanceDashboardData(days: number = 7): Promise<Met
       data: {
         stats,
         totalCount: metrics.length,
-        timeframeDays: days
-      }
+        timeframeDays,
+      },
     }
   } catch (error) {
+    unstable_rethrow(error)
     if (error instanceof Error && error.name === 'AuthorizationError') {
       return {
         success: false,
-        error: { code: 'UNAUTHORIZED', message: 'Yetkisiz erişim.' }
+        error: { code: 'UNAUTHORIZED', message: 'Yetkisiz erişim.' },
       }
     }
 
     logger.error('Unexpected error in getPerformanceDashboardData', {
       component: 'performance-actions',
-      error: error instanceof Error ? error.message : String(error)
+      error: error instanceof Error ? error.message : String(error),
     })
     return {
       success: false,
-      error: { code: 'INTERNAL_ERROR', message: 'Beklenmedik bir sunucu hatası oluştu.' }
+      error: { code: 'INTERNAL_ERROR', message: 'Beklenmedik bir sunucu hatası oluştu.' },
     }
   }
 }

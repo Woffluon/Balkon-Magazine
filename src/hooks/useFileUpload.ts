@@ -3,6 +3,7 @@ import { uploadFileToStorage } from '@/app/(admin)/admin/actions'
 import { logger } from '@/lib/services/Logger'
 import { ErrorHandler } from '@/lib/errors/errorHandler'
 import { AppError, ValidationError } from '@/lib/errors/AppError'
+import { ERROR_CATALOG } from '@/lib/constants/errorCatalog'
 import { executeAsyncOperation } from '@/lib/utils/asyncPatterns'
 import { TypeGuards, ValidationHelpers } from '@/lib/guards/runtimeTypeGuards'
 
@@ -216,21 +217,6 @@ export function useFileUpload(
         // Execute upload with standardized async patterns (Requirement 7.1)
         const uploadResult = await executeAsyncOperation(
           async () => {
-            // Convert File/Blob to ArrayBuffer for server action
-            // Requirement 14.3: Convert File to ArrayBuffer on client
-            const arrayBuffer = await file.arrayBuffer()
-
-            // Check if aborted after reading file
-            if (abortController.signal.aborted) {
-              throw new AppError(
-                'Upload cancelled by user',
-                'UPLOAD_CANCELLED',
-                499,
-                'Yükleme işlemi iptal edildi.',
-                true
-              )
-            }
-
             // Get content type with validation
             const contentType = ValidationHelpers.validateOrDefault(
               file.type,
@@ -239,19 +225,10 @@ export function useFileUpload(
               'file.type'
             )
 
-            logger.debug('File converted to ArrayBuffer', {
-              hook: 'useFileUpload',
-              operation: 'uploadFile',
-              arrayBufferSize: arrayBuffer.byteLength,
-              contentType
-            })
-
-            // Call server action to upload file using FormData with a File object to bypass React serialization limits
-            // Requirements 14.1, 14.4, 14.5: Use server action with server-side client
-            const fileToUpload = new File([arrayBuffer], 'upload', { type: contentType })
+            // Call server action directly with File/Blob in FormData (avoids redundant ArrayBuffer copy)
             const formData = new FormData()
             formData.append('path', validatedPath)
-            formData.append('file', fileToUpload)
+            formData.append('file', file)
             formData.append('contentType', contentType)
 
             const result = await uploadFileToStorage(formData)
@@ -294,18 +271,40 @@ export function useFileUpload(
         }
 
         if (!serverResult.success) {
-          const errorMessage = TypeGuards.isObject(serverResult.error) && TypeGuards.isString(serverResult.error.userMessage)
-            ? serverResult.error.userMessage
-            : TypeGuards.isObject(serverResult.error) && TypeGuards.isString(serverResult.error.message)
-            ? serverResult.error.message
-            : 'Dosya yüklenemedi. Lütfen tekrar deneyin.'
-          
+          const serverError = TypeGuards.isObject(serverResult.error)
+            ? (serverResult.error as Record<string, unknown>)
+            : undefined
+          const errorCode =
+            serverError && TypeGuards.isString(serverError.code) && serverError.code.length > 0
+              ? serverError.code
+              : 'STORAGE_UPLOAD_FAILED'
+          const errorMessage =
+            serverError && TypeGuards.isString(serverError.userMessage)
+              ? serverError.userMessage
+              : serverError && TypeGuards.isString(serverError.message)
+                ? serverError.message
+                : 'Dosya yüklenemedi. Lütfen tekrar deneyin.'
+
+          const catalogEntry = ERROR_CATALOG[errorCode]
+          const isNonRetryableCode =
+            errorCode === 'VALIDATION_ERROR' ||
+            errorCode.startsWith('VALIDATION_') ||
+            errorCode === 'AUTH_ERROR' ||
+            errorCode.startsWith('AUTH_')
+          const isRetryable =
+            serverError && TypeGuards.isBoolean(serverError.isRetryable)
+              ? serverError.isRetryable
+              : catalogEntry
+                ? catalogEntry.isRetryable
+                : !isNonRetryableCode
+
           throw new AppError(
             errorMessage,
-            'STORAGE_UPLOAD_FAILED',
-            500,
+            errorCode,
+            isNonRetryableCode ? 400 : 500,
             errorMessage,
-            true
+            isRetryable,
+            serverError?.details
           )
         }
 

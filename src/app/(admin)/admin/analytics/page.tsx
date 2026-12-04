@@ -8,7 +8,6 @@ import { DynamicAnalyticsDashboard } from '@/lib/dynamic-imports'
 import { t } from '@/lib/i18n'
 import { requireAdmin } from '@/lib/services/authorization'
 import { logger } from '@/lib/services/Logger'
-import { getAuthenticatedClient } from '@/lib/supabase/server'
 
 export const metadata: Metadata = {
   title: `${t('analytics.title')} - Balkon Dergisi`,
@@ -30,8 +29,7 @@ export default async function AnalyticsPage() {
     throw error
   }
 
-  const supabase = await getAuthenticatedClient()
-  const userEmail = authContext.userEmail
+  const { supabase, userEmail } = authContext
 
   const { data: magazines } = await supabase
     .from('magazines')

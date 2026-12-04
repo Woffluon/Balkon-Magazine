@@ -239,8 +239,8 @@ export class SupabaseMagazineRepository implements IMagazineRepository {
   }
 
   /**
-   * Creates a new magazine record with upsert logic
-   * If a magazine with the same issue_number exists, it will be updated
+   * Creates a new magazine record
+   * Fails with a duplicate entry error if issue_number already exists
    * 
    * Implements retry logic (Requirements 6.2):
    * - Retries up to 3 times on transient failures
@@ -263,7 +263,7 @@ export class SupabaseMagazineRepository implements IMagazineRepository {
         async () => {
           const { data, error } = await this.client
             .from('magazines')
-            .upsert(dto, { onConflict: 'issue_number' })
+            .insert(dto)
             .select()
             .single()
 

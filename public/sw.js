@@ -1,4 +1,4 @@
-const CACHE_NAME = 'balkon-cache-v1'
+const CACHE_NAME = 'balkon-cache-v2'
 const STATIC_ASSETS = [
   '/',
   '/offline.html',
@@ -7,7 +7,7 @@ const STATIC_ASSETS = [
 ]
 
 const IMAGE_CACHE_NAME = 'balkon-images-cache'
-const MAX_IMAGE_CACHE_SIZE_BYTES = 50 * 1024 * 1024 // 50MB limit
+const MAX_IMAGE_ENTRIES = 120
 
 // Install event - Cache offline fallback and critical static resources
 self.addEventListener('install', (event) => {
@@ -35,36 +35,15 @@ self.addEventListener('activate', (event) => {
   )
 })
 
-// LRU Eviction helper for Image cache
-async function limitCacheSize(cacheName, maxBytes) {
+// Sequential entry-count eviction helper for Image cache
+async function limitImageCacheEntries(cacheName, maxEntries) {
   const cache = await caches.open(cacheName)
   const keys = await cache.keys()
-  
-  let currentSize = 0
-  const entries = []
+  if (keys.length <= maxEntries) return
 
-  // Gather sizes
-  for (const key of keys) {
-    const response = await cache.match(key)
-    if (response) {
-      const contentLength = response.headers.get('content-length')
-      const size = contentLength ? parseInt(contentLength, 10) : 0
-      entries.push({ key, size, time: new Date(response.headers.get('date') || Date.now()).getTime() })
-      currentSize += size
-    }
-  }
-
-  // Sort by oldest first (LRU)
-  entries.sort((a, b) => a.time - b.time)
-
-  // Evict until size is within limit
-  while (currentSize > maxBytes && entries.length > 0) {
-    const oldest = entries.shift()
-    if (oldest) {
-      await cache.delete(oldest.key)
-      currentSize -= oldest.size
-      console.log('[Service Worker] Evicted image cache item due to 50MB limit:', oldest.key.url)
-    }
+  const excessCount = keys.length - maxEntries
+  for (let i = 0; i < excessCount; i++) {
+    await cache.delete(keys[i])
   }
 }
 
@@ -78,16 +57,26 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
+  // Bypass /admin and /api routes completely (never cache)
+  if (
+    url.origin === self.location.origin &&
+    (url.pathname.startsWith('/admin') || url.pathname.startsWith('/api'))
+  ) {
+    return
+  }
+
   // 1. Navigation request (HTML pages) -> Network-first with offline fallback
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          // Keep a copy of page cache for offline reading
-          const responseClone = response.clone()
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(request, responseClone)
-          })
+          // Keep a copy of successful page responses for offline reading
+          if (response.ok) {
+            const responseClone = response.clone()
+            caches.open(CACHE_NAME).then((cache) => {
+              cache.put(request, responseClone)
+            })
+          }
           return response
         })
         .catch(() => {
@@ -104,23 +93,22 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
-  // 2. Images -> Stale-while-revalidate with 50MB limit
+  // 2. Images -> Stale-while-revalidate with MAX_IMAGE_ENTRIES limit
   if (request.destination === 'image' || url.pathname.match(/\.(png|jpg|jpeg|gif|webp|avif|svg)$/)) {
     event.respondWith(
       caches.open(IMAGE_CACHE_NAME).then(async (cache) => {
         const cachedResponse = await cache.match(request)
-        
+
         const fetchPromise = fetch(request)
           .then((networkResponse) => {
-            if (networkResponse.status === 200) {
+            if (networkResponse.ok) {
               cache.put(request, networkResponse.clone())
-              // Perform LRU size enforcement asynchronously
-              limitCacheSize(IMAGE_CACHE_NAME, MAX_IMAGE_CACHE_SIZE_BYTES)
+              limitImageCacheEntries(IMAGE_CACHE_NAME, MAX_IMAGE_ENTRIES)
             }
             return networkResponse
           })
           .catch(() => {
-            // Silently swallow network errors, returning cached image if available
+            return cachedResponse || new Response(null, { status: 504 })
           })
 
         return cachedResponse || fetchPromise
@@ -159,8 +147,9 @@ self.addEventListener('fetch', (event) => {
 
   // 4. Default: Network-first
   event.respondWith(
-    fetch(request).catch(() => {
-      return caches.match(request)
+    fetch(request).catch(async () => {
+      const cached = await caches.match(request)
+      return cached || new Response(null, { status: 504 })
     })
   )
 })

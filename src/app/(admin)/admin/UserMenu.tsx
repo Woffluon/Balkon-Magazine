@@ -40,7 +40,7 @@ export function UserMenu({ userEmail }: UserMenuProps) {
           ? String((error as { digest?: unknown }).digest)
           : ''
       if (digest.startsWith('NEXT_REDIRECT')) {
-        throw error
+        return
       }
       toast.error(t('errors.logoutFailed'))
       setIsLoggingOut(false)

@@ -1,7 +1,10 @@
 import { FLIPBOOK_PRELOAD } from '@/lib/constants/flipbook'
 
+export const MAX_DECODED_CACHE_SIZE = 40
+
 /**
  * In-memory cache of already decoded image URLs to prevent redundant decode operations.
+ * Bounded to MAX_DECODED_CACHE_SIZE entries with LRU/FIFO eviction.
  */
 export const decodedCache = new Set<string>()
 
@@ -9,6 +12,22 @@ export const decodedCache = new Set<string>()
  * Tracks in-flight decode promises by URL to deduplicate concurrent requests for the same image.
  */
 const inFlightDecodes = new Map<string, Promise<boolean>>()
+
+/**
+ * Adds a URL to decodedCache while refreshing its recency and enforcing MAX_DECODED_CACHE_SIZE.
+ */
+function addToDecodedCache(url: string): void {
+  if (decodedCache.has(url)) {
+    decodedCache.delete(url)
+  }
+  decodedCache.add(url)
+
+  while (decodedCache.size > MAX_DECODED_CACHE_SIZE) {
+    const oldest = decodedCache.values().next().value
+    if (oldest === undefined) break
+    decodedCache.delete(oldest)
+  }
+}
 
 /**
  * Resets the decoded image cache (primarily for testing and cache invalidation).
@@ -42,12 +61,13 @@ export function decodeImage(url: string): Promise<boolean> {
 
   const cleanUrl = url.trim()
   if (decodedCache.has(cleanUrl)) {
+    addToDecodedCache(cleanUrl)
     return Promise.resolve(true)
   }
 
   // Handle SSR / non-browser environments gracefully
   if (typeof Image === 'undefined') {
-    decodedCache.add(cleanUrl)
+    addToDecodedCache(cleanUrl)
     return Promise.resolve(true)
   }
 
@@ -65,7 +85,7 @@ export function decodeImage(url: string): Promise<boolean> {
         img
           .decode()
           .then(() => {
-            decodedCache.add(cleanUrl)
+            addToDecodedCache(cleanUrl)
             resolve(true)
           })
           .catch(() => {
@@ -73,7 +93,7 @@ export function decodeImage(url: string): Promise<boolean> {
           })
       } else {
         img.onload = () => {
-          decodedCache.add(cleanUrl)
+          addToDecodedCache(cleanUrl)
           resolve(true)
         }
         img.onerror = () => {
@@ -97,6 +117,7 @@ export interface SlidingWindowOptions {
   ahead?: number
   behind?: number
   concurrency?: number
+  signal?: AbortSignal
 }
 
 /**
@@ -105,7 +126,7 @@ export interface SlidingWindowOptions {
  *
  * @param urls Array of all magazine page URLs
  * @param currentPage Current active page index (0-based)
- * @param options Ahead and behind page window sizes
+ * @param options Ahead, behind, concurrency, and optional AbortSignal
  * @returns Array of URLs that were prefetched
  */
 export async function prefetchSlidingWindow(
@@ -113,7 +134,7 @@ export async function prefetchSlidingWindow(
   currentPage: number,
   options?: SlidingWindowOptions
 ): Promise<string[]> {
-  if (!urls || urls.length === 0) {
+  if (!urls || urls.length === 0 || options?.signal?.aborted) {
     return []
   }
 
@@ -159,21 +180,25 @@ export async function prefetchSlidingWindow(
   const workerCount = Math.max(1, Math.min(targetUrls.length, normalizedConcurrency))
 
   let nextIndex = 0
+  const started = new Array<boolean>(targetUrls.length).fill(false)
   const workers = Array.from({ length: workerCount }, async () => {
     while (nextIndex < targetUrls.length) {
+      if (options?.signal?.aborted) return
       const idx = nextIndex++
+      started[idx] = true
       await decodeImage(targetUrls[idx])
     }
   })
 
   await Promise.all(workers)
 
-  return targetUrls
+  return targetUrls.filter((_, idx) => started[idx])
 }
 
 /**
  * Passively prefetches all remaining magazine pages during browser idle periods
- * via requestIdleCallback (with setTimeout fallback).
+ * via requestIdleCallback (with setTimeout fallback), decoding at most one image
+ * per idle slice and chaining via `.finally`.
  *
  * @param urls All magazine page URLs
  * @param startPage Initial page index to start prefetching outward from (defaults to 0)
@@ -198,45 +223,50 @@ export function idlePrefetchAllPages(urls: string[], startPage = 0): () => void 
     pendingIndices.push(i)
   }
 
+  const processSingleIdleDecode = () => {
+    if (isCancelled || pendingIndices.length === 0) return
+
+    let nextUrl: string | undefined
+    while (pendingIndices.length > 0) {
+      const idx = pendingIndices.shift()
+      if (idx !== undefined) {
+        const candidate = urls[idx]
+        if (candidate && !decodedCache.has(candidate)) {
+          nextUrl = candidate
+          break
+        }
+      }
+    }
+
+    if (!nextUrl) return
+
+    void decodeImage(nextUrl).finally(() => {
+      if (!isCancelled && pendingIndices.length > 0) {
+        scheduleNext()
+      }
+    })
+  }
+
   const scheduleNext = () => {
     if (isCancelled || pendingIndices.length === 0) return
 
     if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
-      idleHandle = (window as unknown as { requestIdleCallback: (cb: (deadline: { timeRemaining: () => number, didTimeout: boolean }) => void, opts?: { timeout: number }) => number }).requestIdleCallback(
-        async (deadline) => {
-          while (
-            !isCancelled &&
-            pendingIndices.length > 0 &&
-            (deadline.timeRemaining() > 0 || deadline.didTimeout)
-          ) {
-            const idx = pendingIndices.shift()
-            if (idx !== undefined) {
-              const url = urls[idx]
-              if (url && !decodedCache.has(url)) {
-                await decodeImage(url)
-              }
-            }
-          }
-
-          if (!isCancelled && pendingIndices.length > 0) {
-            scheduleNext()
-          }
+      idleHandle = (
+        window as unknown as {
+          requestIdleCallback: (
+            cb: (deadline: { timeRemaining: () => number; didTimeout: boolean }) => void,
+            opts?: { timeout: number }
+          ) => number
+        }
+      ).requestIdleCallback(
+        () => {
+          processSingleIdleDecode()
         },
         { timeout: 2000 }
       )
     } else {
-      idleHandle = setTimeout(async () => {
-        if (isCancelled || pendingIndices.length === 0) return
-        const idx = pendingIndices.shift()
-        if (idx !== undefined) {
-          const url = urls[idx]
-          if (url && !decodedCache.has(url)) {
-            await decodeImage(url)
-          }
-        }
-        if (!isCancelled && pendingIndices.length > 0) {
-          scheduleNext()
-        }
+      idleHandle = setTimeout(() => {
+        processSingleIdleDecode()
       }, 50)
     }
   }

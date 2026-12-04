@@ -105,7 +105,15 @@ export function validatePath(
   }
   
   // Check for path traversal attempts
-  if (path.includes('..') || path.includes('./') || path.includes('.\\')) {
+  const lowerPath = path.toLowerCase()
+  if (
+    path.includes('..') ||
+    path.includes('./') ||
+    path.includes('.\\') ||
+    lowerPath.includes('%2e') ||
+    lowerPath.includes('%2f') ||
+    lowerPath.includes('%5c')
+  ) {
     throw new AppError(
       'Path contains path traversal sequences',
       'PATH_TRAVERSAL_ATTEMPT',
@@ -281,9 +289,8 @@ export function normalizePath(path: string): string {
  * ```
  */
 export function createMagazineFolderPath(issueNumber: number | string): string {
-  const issue = isNumber(issueNumber) ? issueNumber : parseInt(String(issueNumber), 10)
-  
-  if (!isNumber(issue) || issue < 1) {
+  const raw = String(issueNumber).trim()
+  if (!/^\d+$/.test(raw)) {
     throw new AppError(
       'Issue number must be a positive integer',
       'INVALID_ISSUE_NUMBER',
@@ -293,7 +300,19 @@ export function createMagazineFolderPath(issueNumber: number | string): string {
       { issueNumber }
     )
   }
-  
+
+  const issue = Number(raw)
+  if (!Number.isSafeInteger(issue) || issue < 1) {
+    throw new AppError(
+      'Issue number must be a positive integer',
+      'INVALID_ISSUE_NUMBER',
+      400,
+      'Sayı numarası pozitif bir tam sayı olmalıdır.',
+      false,
+      { issueNumber }
+    )
+  }
+
   return String(issue)
 }
 

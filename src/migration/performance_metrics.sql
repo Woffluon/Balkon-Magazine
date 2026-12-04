@@ -20,11 +20,12 @@ CREATE POLICY "Allow public inserts on performance_metrics"
   WITH CHECK (true);
 
 -- Allow authenticated admin users to read performance metrics
-CREATE POLICY "Allow admin read on performance_metrics" 
-  ON public.performance_metrics 
-  FOR SELECT 
+DROP POLICY IF EXISTS "Allow admin read on performance_metrics" ON public.performance_metrics;
+CREATE POLICY "Allow admin read on performance_metrics"
+  ON public.performance_metrics
+  FOR SELECT
   TO authenticated
-  USING (true);
+  USING (public.current_user_is_admin());
 
 -- Add indexes for aggregation performance
 CREATE INDEX IF NOT EXISTS idx_performance_metrics_name_created ON public.performance_metrics(name, created_at DESC);

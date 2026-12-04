@@ -25,8 +25,7 @@ export default function AdminError({
       stack: error.stack,
       boundary: 'admin',
       section: 'admin-dashboard',
-      url: typeof window !== 'undefined' ? window.location.href : undefined,
-      userAgent: typeof window !== 'undefined' ? window.navigator.userAgent : undefined,
+      pathname: typeof window !== 'undefined' ? window.location.pathname : undefined,
     })
   }, [error])
 

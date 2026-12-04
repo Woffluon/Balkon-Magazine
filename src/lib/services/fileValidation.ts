@@ -73,36 +73,35 @@ export async function validatePDF(file: File): Promise<FileValidationResult> {
 export async function validateImage(file: File): Promise<FileValidationResult> {
   try {
     const bytes = await readFileBytes(file, 12)
+    let detectedType: (typeof ALLOWED_MIME_TYPES.IMAGE)[number] | null = null
 
-    if (bytes.length >= 4) {
-      const pngSignature = bytes.slice(0, 4)
-      if (bytesMatch(pngSignature, MAGIC_NUMBERS.PNG)) {
-        return { valid: true }
+    if (bytes.length >= 4 && bytesMatch(bytes.slice(0, 4), MAGIC_NUMBERS.PNG)) {
+      detectedType = 'image/png'
+    } else if (bytes.length >= 3 && bytesMatch(bytes.slice(0, 3), MAGIC_NUMBERS.JPEG)) {
+      detectedType = 'image/jpeg'
+    } else if (
+      bytes.length >= 12 &&
+      bytesMatch(bytes.slice(0, 4), MAGIC_NUMBERS.WEBP_RIFF) &&
+      bytesMatch(bytes.slice(8, 12), MAGIC_NUMBERS.WEBP_WEBP)
+    ) {
+      detectedType = 'image/webp'
+    }
+
+    if (!detectedType) {
+      return {
+        valid: false,
+        error: t('validation.coverInvalidType'),
       }
     }
 
-    if (bytes.length >= 3) {
-      const jpegSignature = bytes.slice(0, 3)
-      if (bytesMatch(jpegSignature, MAGIC_NUMBERS.JPEG)) {
-        return { valid: true }
+    if (file.type && file.type !== detectedType) {
+      return {
+        valid: false,
+        error: t('validation.coverInvalidType'),
       }
     }
 
-    if (bytes.length >= 12) {
-      const riffSignature = bytes.slice(0, 4)
-      const webpSignature = bytes.slice(8, 12)
-      if (
-        bytesMatch(riffSignature, MAGIC_NUMBERS.WEBP_RIFF) &&
-        bytesMatch(webpSignature, MAGIC_NUMBERS.WEBP_WEBP)
-      ) {
-        return { valid: true }
-      }
-    }
-
-    return {
-      valid: false,
-      error: t('validation.coverInvalidType'),
-    }
+    return { valid: true }
   } catch {
     return {
       valid: false,
@@ -135,6 +134,13 @@ export async function validateFileSize(
   file: File,
   maxSizeBytes: number
 ): Promise<FileValidationResult> {
+  if (file.size <= 0) {
+    return {
+      valid: false,
+      error: 'Dosya boş olamaz.',
+    }
+  }
+
   if (file.size > maxSizeBytes) {
     return {
       valid: false,

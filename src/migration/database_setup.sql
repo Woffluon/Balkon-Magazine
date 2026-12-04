@@ -444,13 +444,17 @@ CREATE POLICY "Admin can manage magazine images"
 
 -- Yeni kullanıcı profili otomatik oluşturma fonksiyonu
 CREATE OR REPLACE FUNCTION public.handle_new_user()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
 BEGIN
   INSERT INTO public.user_profiles (user_id, role)
   VALUES (NEW.id, 'user');
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
 -- Mevcut trigger'ı kaldır
 DROP TRIGGER IF EXISTS on_auth_user_created ON auth.users;

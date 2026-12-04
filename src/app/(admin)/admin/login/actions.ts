@@ -2,11 +2,12 @@
 
 import { getServerClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
-import { redirect } from 'next/navigation'
+import { redirect, unstable_rethrow } from 'next/navigation'
 import { headers } from 'next/headers'
 import { parseFormDataWithZod } from '@/lib/validators/formDataParser'
 import { loginSchema } from '@/lib/validators/magazineSchemas'
-import { ValidationError } from '@/lib/errors/AppError'
+import { AppError, ValidationError } from '@/lib/errors/AppError'
+import { verifyCSRFOrigin } from '@/lib/services/authorization'
 import { rateLimiter } from '@/lib/services/rateLimiting'
 import { getErrorEntry } from '@/lib/constants/errorCatalog'
 
@@ -19,21 +20,11 @@ export type LogoutState = {
 }
 
 /**
- * Extract client IP address from request headers
- * Checks multiple headers in order of preference
+ * Extract client IP address from the single trusted proxy header.
  */
 async function getClientIP(): Promise<string> {
   const headersList = await headers()
-  
-  // Check common headers for client IP (in order of preference)
-  const ip = 
-    headersList.get('x-forwarded-for')?.split(',')[0].trim() ||
-    headersList.get('x-real-ip') ||
-    headersList.get('cf-connecting-ip') || // Cloudflare
-    headersList.get('x-client-ip') ||
-    'unknown'
-  
-  return ip
+  return headersList.get('x-real-ip')?.trim() || 'unknown'
 }
 
 export async function login(
@@ -41,61 +32,62 @@ export async function login(
   formData: FormData
 ): Promise<LoginState> {
   try {
-    // Extract client IP for rate limiting
     const clientIP = await getClientIP()
 
-    // Check rate limit before processing login
-    if (!rateLimiter.checkLoginLimit(clientIP)) {
+    if (!rateLimiter.checkAndConsumeLogin(clientIP)) {
       const resetTime = rateLimiter.getLoginResetTime(clientIP)
       const minutesRemaining = resetTime ? Math.ceil(resetTime / 60000) : 15
-      return { 
-        error: `Çok fazla başarısız giriş denemesi. Lütfen ${minutesRemaining} dakika sonra tekrar deneyin.` 
+      return {
+        error: `Çok fazla başarısız giriş denemesi. Lütfen ${minutesRemaining} dakika sonra tekrar deneyin.`,
       }
     }
 
     const supabase = await getServerClient()
-
-    // Validate form data using Zod schema
     const data = parseFormDataWithZod(formData, loginSchema)
 
-    const { error } = await supabase.auth.signInWithPassword({
+    const { data: signInData, error } = await supabase.auth.signInWithPassword({
       email: data.email,
       password: data.password,
     })
 
-    if (error) {
-      // Record failed login attempt
-      rateLimiter.recordLoginAttempt(clientIP)
-      
-      // Use generic error message from catalog to avoid revealing security details
-      // Don't expose whether email or password was wrong
+    if (error || !signInData.user) {
       const errorEntry = getErrorEntry('AUTH_INVALID_CREDENTIALS')
       return { error: errorEntry.userMessage }
     }
 
-    // Reset login attempts on successful login
-    rateLimiter.resetLoginAttempts(clientIP)
+    const { data: profile, error: profileError } = await supabase
+      .from('user_profiles')
+      .select('role')
+      .eq('user_id', signInData.user.id)
+      .single()
 
+    if (profileError || !profile || profile.role !== 'admin') {
+      await supabase.auth.signOut()
+      const errorEntry = getErrorEntry('AUTH_UNAUTHORIZED')
+      return { error: errorEntry.userMessage }
+    }
+
+    rateLimiter.resetLoginAttempts(clientIP)
     revalidatePath('/', 'layout')
   } catch (error) {
+    unstable_rethrow(error)
     if (error instanceof ValidationError) {
       return { error: error.userMessage }
     }
-    
-    // Use generic error message from catalog for unexpected errors
+
     const errorEntry = getErrorEntry('GENERAL_OPERATION_FAILED')
     return { error: errorEntry.userMessage }
   }
-  
-  // Redirect outside of try-catch because Next.js redirect throws an error by design
+
   redirect('/admin')
 }
 
 export async function logout(): Promise<LogoutState> {
   try {
+    await verifyCSRFOrigin()
     const supabase = await getServerClient()
     const { error } = await supabase.auth.signOut()
-    
+
     if (error) {
       const { logger } = await import('@/lib/services/Logger')
       logger.error('Logout sign-out failed', {
@@ -106,6 +98,11 @@ export async function logout(): Promise<LogoutState> {
       return { error: 'Çıkış işlemi tamamlanamadı. Lütfen tekrar deneyin.' }
     }
   } catch (error) {
+    unstable_rethrow(error)
+    if (error instanceof AppError) {
+      return { error: error.userMessage }
+    }
+
     const { logger } = await import('@/lib/services/Logger')
     logger.error('Logout operation failed', {
       operation: 'logout',
@@ -114,7 +111,6 @@ export async function logout(): Promise<LogoutState> {
     })
     return { error: 'Çıkış işlemi tamamlanamadı. Lütfen tekrar deneyin.' }
   }
-  
+
   redirect('/admin/login')
 }
-

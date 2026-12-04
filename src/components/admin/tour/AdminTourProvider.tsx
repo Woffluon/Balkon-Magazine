@@ -1,8 +1,5 @@
 'use client'
 
-import 'driver.js/dist/driver.css'
-import '@/components/admin/tour/driver-theme.css'
-
 import {
   useCallback,
   useEffect,
@@ -29,6 +26,7 @@ import {
 } from '@/lib/tour/steps'
 
 export interface AdminTourProviderProps {
+  userId?: string
   userEmail?: string
   children: ReactNode
 }
@@ -78,9 +76,33 @@ function getFalseSnapshot(): boolean {
   return false
 }
 
-function normalizeUserKey(userEmail?: string): string {
-  const trimmed = userEmail?.trim()
-  return trimmed && trimmed.length > 0 ? trimmed : 'anon'
+/**
+ * Resolves an opaque localStorage user key: prefers opaque `userId`, otherwise
+ * computes a non-reversible 64-bit FNV-1a hex hash from `userEmail` so raw PII
+ * is never stored in localStorage keys.
+ */
+function normalizeUserKey(userId?: string, userEmail?: string): string {
+  const trimmedId = userId?.trim()
+  if (trimmedId && trimmedId.length > 0) {
+    return trimmedId
+  }
+
+  const trimmedEmail = userEmail?.trim().toLowerCase()
+  if (!trimmedEmail || trimmedEmail.length === 0) {
+    return 'anon'
+  }
+
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < trimmedEmail.length; i += 1) {
+    const code = trimmedEmail.charCodeAt(i)
+    h1 ^= code
+    h1 = Math.imul(h1, 0x01000193)
+    h2 ^= code + i
+    h2 = Math.imul(h2, 0x85ebca6b)
+  }
+
+  return `u_${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`
 }
 
 function getMainStorageKey(userKey: string): string {
@@ -137,6 +159,11 @@ function isLoginPath(pathname: string | null): boolean {
   return pathname === '/admin/login' || Boolean(pathname?.startsWith('/admin/login/'))
 }
 
+function hasOpenDialog(): boolean {
+  if (typeof document === 'undefined') return false
+  return document.querySelector('[role="dialog"][data-state="open"]') !== null
+}
+
 function getGuideTriggerElement(): HTMLElement | null {
   const trigger = document.querySelector('[data-tour="guide-trigger"]')
   return trigger instanceof HTMLElement ? trigger : null
@@ -147,25 +174,19 @@ function getGuideTriggerElement(): HTMLElement | null {
  * reduced-motion/keyboard accessibility handling, and the contextual `HelpDrawer`.
  */
 export function AdminTourProvider({
+  userId,
   userEmail,
   children,
 }: AdminTourProviderProps): React.JSX.Element {
   const pathname = usePathname()
-  const userKey = normalizeUserKey(userEmail)
+  const userKey = normalizeUserKey(userId, userEmail)
   const mainStorageKey = getMainStorageKey(userKey)
   const loginRoute = isLoginPath(pathname)
 
-  const [prevPathname, setPrevPathname] = useState(pathname)
-  const [isHelpDrawerOpen, setIsHelpDrawerOpen] = useState(false)
+  const [helpDrawerPathname, setHelpDrawerPathname] = useState<string | null>(null)
   const [isTourActive, setIsTourActive] = useState(false)
   const [liveAnnouncement, setLiveAnnouncement] = useState('')
-
-  if (pathname !== prevPathname) {
-    setPrevPathname(pathname)
-    if (isHelpDrawerOpen) {
-      setIsHelpDrawerOpen(false)
-    }
-  }
+  const isHelpDrawerOpen = helpDrawerPathname !== null && helpDrawerPathname === pathname
 
   const getMainTourCompletedSnapshot = useCallback(
     () => readTourStatus(mainStorageKey) === 'completed',
@@ -177,6 +198,7 @@ export function AdminTourProvider({
     getFalseSnapshot
   )
 
+  const isMountedRef = useRef(true)
   const driverRef = useRef<Driver | null>(null)
   const activeMetaRef = useRef<ActiveTourMeta | null>(null)
   const runIdRef = useRef(0)
@@ -184,6 +206,13 @@ export function AdminTourProvider({
   const previousFocusRef = useRef<HTMLElement | null>(null)
   const isHelpDrawerOpenRef = useRef(isHelpDrawerOpen)
   const pathnameRef = useRef(pathname)
+
+  useEffect(() => {
+    isMountedRef.current = true
+    return () => {
+      isMountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     isHelpDrawerOpenRef.current = isHelpDrawerOpen
@@ -205,8 +234,11 @@ export function AdminTourProvider({
       driverRef.current = null
     }
     activeMetaRef.current = null
-    setIsTourActive(false)
-    setLiveAnnouncement('')
+    if (isMountedRef.current) {
+      setHelpDrawerPathname(null)
+      setIsTourActive(false)
+      setLiveAnnouncement('')
+    }
   }, [clearPendingLaunch])
 
   const launchTour = useCallback(
@@ -222,6 +254,10 @@ export function AdminTourProvider({
       const execute = async () => {
         const currentRunId = ++runIdRef.current
 
+        if (!isMountedRef.current || isHelpDrawerOpenRef.current || hasOpenDialog()) {
+          return
+        }
+
         if (driverRef.current) {
           driverRef.current.destroy()
           driverRef.current = null
@@ -232,9 +268,19 @@ export function AdminTourProvider({
           return
         }
 
-        const { driver } = await import('driver.js')
+        const [{ driver }] = await Promise.all([
+          import('driver.js'),
+          import('driver.js/dist/driver.css'),
+          import('@/components/admin/tour/driver-theme.css'),
+        ])
 
-        if (currentRunId !== runIdRef.current || isLoginPath(pathnameRef.current)) {
+        if (
+          !isMountedRef.current ||
+          currentRunId !== runIdRef.current ||
+          isLoginPath(pathnameRef.current) ||
+          isHelpDrawerOpenRef.current ||
+          hasOpenDialog()
+        ) {
           return
         }
 
@@ -288,7 +334,7 @@ export function AdminTourProvider({
             const titleText = popover.title.textContent?.trim() ?? ''
             const descText = popover.description.textContent?.trim() ?? ''
             const summary = [progressText, titleText, descText].filter(Boolean).join('. ')
-            if (summary) {
+            if (summary && isMountedRef.current) {
               setLiveAnnouncement(summary)
             }
           },
@@ -298,8 +344,10 @@ export function AdminTourProvider({
 
             driverRef.current = null
             activeMetaRef.current = null
-            setIsTourActive(false)
-            setLiveAnnouncement('')
+            if (isMountedRef.current) {
+              setIsTourActive(false)
+              setLiveAnnouncement('')
+            }
 
             if (closedMeta && reason !== 'api' && reason !== 'replaced') {
               const status: TourCompletionStatus =
@@ -325,7 +373,9 @@ export function AdminTourProvider({
 
         const instance = driver(config)
         driverRef.current = instance
-        setIsTourActive(true)
+        if (isMountedRef.current) {
+          setIsTourActive(true)
+        }
         instance.drive(0)
       }
 
@@ -334,7 +384,7 @@ export function AdminTourProvider({
       // When triggered from HelpDrawer, close the drawer first so Radix Dialog focus scope
       // releases before Driver.js opens its popover.
       if (isHelpDrawerOpenRef.current) {
-        setIsHelpDrawerOpen(false)
+        setHelpDrawerPathname(null)
         const delayMs = prefersReducedMotion() ? 20 : 200
         pendingLaunchTimeoutRef.current = window.setTimeout(() => {
           pendingLaunchTimeoutRef.current = null
@@ -387,11 +437,11 @@ export function AdminTourProvider({
     if (isLoginPath(pathnameRef.current)) {
       return
     }
-    setIsHelpDrawerOpen(true)
+    setHelpDrawerPathname(pathnameRef.current ?? '')
   }, [])
 
   const closeHelpDrawer = useCallback(() => {
-    setIsHelpDrawerOpen(false)
+    setHelpDrawerPathname(null)
   }, [])
 
   // Clean up active tour whenever the route changes or provider unmounts.
@@ -414,7 +464,7 @@ export function AdminTourProvider({
       }
 
       const timerId = window.setTimeout(() => {
-        if (driverRef.current?.isActive() || isHelpDrawerOpenRef.current) {
+        if (driverRef.current?.isActive() || isHelpDrawerOpenRef.current || hasOpenDialog()) {
           return
         }
         launchTour(
@@ -452,7 +502,7 @@ export function AdminTourProvider({
     const intervalId = window.setInterval(() => {
       attempts += 1
 
-      if (driverRef.current?.isActive() || isHelpDrawerOpenRef.current) {
+      if (driverRef.current?.isActive() || isHelpDrawerOpenRef.current || hasOpenDialog()) {
         window.clearInterval(intervalId)
         return
       }

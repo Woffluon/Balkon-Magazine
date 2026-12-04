@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect } from 'react'
+import Link from 'next/link'
 import { useParams } from 'next/navigation'
 import { logger } from '@/lib/services/Logger'
 import { env } from '@/lib/config/env'
@@ -113,14 +114,13 @@ export default function MagazineDetailError({
               >
                 Tekrar Dene
               </button>
-              <button
-                type="button"
-                onClick={() => window.location.href = '/'}
+              <Link
+                href="/"
                 className="px-6 py-3 bg-white text-red-600 border border-red-300 rounded-lg font-medium hover:bg-red-50 transition-colors focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2 text-center"
                 aria-label="Dergi listesine dön"
               >
                 Dergi Listesine Dön
-              </button>
+              </Link>
             </div>
           </div>
         </div>

@@ -1,6 +1,4 @@
 import type { Metadata } from "next";
-import { headers } from "next/headers";
-import Script from "next/script";
 import { Geist, Geist_Mono } from "next/font/google";
 import { AppShell } from "@/components/AppShell";
 import { Toaster } from "@/components/ui/toaster";
@@ -138,12 +136,11 @@ function getSafeUrl(): string {
   }
 }
 
-export default async function RootLayout({
+export default function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
-  const nonce = (await headers()).get('x-nonce') ?? undefined;
   const safeUrl = getSafeUrl();
 
   const structuredData = {
@@ -259,8 +256,8 @@ export default async function RootLayout({
         {env.NEXT_PUBLIC_SUPABASE_URL && (
           <link rel="preconnect" href={env.NEXT_PUBLIC_SUPABASE_URL} crossOrigin="anonymous" />
         )}
-        <link rel="dns-prefetch" href="https://fonts.googleapis.com" />
-        <link rel="dns-prefetch" href="https://fonts.gstatic.com" />
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
 
         {/* Preload critical assets */}
         <link rel="preload" href="/hero_image.webp" as="image" fetchPriority="high" />
@@ -271,13 +268,11 @@ export default async function RootLayout({
         <WebVitalsReporter />
         <ServiceWorkerRegister />
         {/* Structured Data for Sezai Karakoç Anadolu Lisesi Balkon Magazine */}
-        <Script
+        <script
           id="structured-data"
-          nonce={nonce}
           type="application/ld+json"
-        >
-          {escapeJsonLd(structuredData)}
-        </Script>
+          dangerouslySetInnerHTML={{ __html: escapeJsonLd(structuredData) }}
+        />
         {/* Global error handler for uncaught errors and promise rejections */}
         <GlobalErrorHandlerProvider />
         <Toaster />

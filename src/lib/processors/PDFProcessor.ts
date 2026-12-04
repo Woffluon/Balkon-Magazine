@@ -48,7 +48,16 @@ export class PDFProcessor implements IFileProcessor {
       // Process each page and stream to upload immediately
       for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
         const pdfPage = await pdfDoc.getPage(pageNumber)
-        const pageBlob = await this.renderPageToBlob(pdfPage, targetHeight, quality)
+        let pageBlob: Blob
+        try {
+          pageBlob = await this.renderPageToBlob(pdfPage, targetHeight, quality)
+        } finally {
+          try {
+            pdfPage.cleanup()
+          } catch {
+            // Ignore page cleanup errors
+          }
+        }
         
         pages.push({
           pageNumber,
@@ -65,6 +74,15 @@ export class PDFProcessor implements IFileProcessor {
           await new Promise(resolve => setTimeout(resolve, 10))
         }
       }
+
+      if (pages.length === 0) {
+        throw new ProcessingError(
+          'PDF contains no renderable pages',
+          'pdf_processing',
+          'PDF dosyası boş veya işlenebilir sayfa içermiyor.',
+          false
+        )
+      }
       
       return {
         blob: pages[0].blob, // First page as primary
@@ -75,6 +93,9 @@ export class PDFProcessor implements IFileProcessor {
         }
       }
     } catch (error) {
+      if (error instanceof ProcessingError) {
+        throw error
+      }
       if (error instanceof Error) {
         throw new ProcessingError(
           `PDF işleme başarısız: ${error.message}`,
@@ -94,7 +115,7 @@ export class PDFProcessor implements IFileProcessor {
     } finally {
       // Always cleanup PDF document resources, even on error
       if (pdfDoc) {
-        pdfDoc.destroy()
+        await pdfDoc.destroy()
         pdfDoc = null
       }
     }

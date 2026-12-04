@@ -132,7 +132,6 @@ export const MagazineCard = React.memo(function MagazineCard({ magazine, isLates
                 src={coverUrl}
                 alt={`${validatedMagazine.title} kapak görseli - Sayı ${validatedMagazine.issue_number}`}
                 className="absolute inset-0 w-full h-full object-cover transition-all duration-700 group-hover:scale-110 group-hover:brightness-110"
-                style={{ willChange: 'transform' }}
                 fill
                 loading="lazy"
               />
@@ -158,7 +157,7 @@ export const MagazineCard = React.memo(function MagazineCard({ magazine, isLates
           )}
 
           {/* Reading indicator */}
-          <div className="absolute top-3 left-3 opacity-0 group-hover:opacity-100 transition-all duration-300 transform group-hover:scale-110" style={{ willChange: 'transform, opacity' }}>
+          <div className="absolute top-3 left-3 opacity-0 group-hover:opacity-100 transition-all duration-300 transform group-hover:scale-110">
             <div className="bg-white/90 backdrop-blur-sm rounded-full px-3 py-1 text-xs font-bold text-gray-700 shadow-sm border border-white/20">
               OKU
             </div>
@@ -190,7 +189,7 @@ export const MagazineCard = React.memo(function MagazineCard({ magazine, isLates
             </div>
 
             {/* Read more indicator */}
-            <div className="opacity-0 group-hover:opacity-100 transition-all duration-300 transform group-hover:translate-x-1" style={{ willChange: 'transform, opacity' }}>
+            <div className="opacity-0 group-hover:opacity-100 transition-all duration-300 transform group-hover:translate-x-1">
               <svg
                 className="w-4 h-4 text-red-500"
                 fill="none"
@@ -210,29 +209,11 @@ export const MagazineCard = React.memo(function MagazineCard({ magazine, isLates
     </Link>
   )
 }, (prevProps: Props, nextProps: Props) => {
-  // Custom comparison function with type-safe property access (Requirement 7.2)
-  try {
-    const prevMagazine = validateMagazineData(prevProps.magazine)
-    const nextMagazine = validateMagazineData(nextProps.magazine)
-
-    // If either validation fails, force re-render
-    if (!prevMagazine || !nextMagazine) {
-      return false
-    }
-
-    // Deep equality check with validated data
-    return prevMagazine.id === nextMagazine.id &&
-      prevMagazine.title === nextMagazine.title &&
-      prevMagazine.cover_image_url === nextMagazine.cover_image_url &&
-      prevMagazine.issue_number === nextMagazine.issue_number &&
-      prevProps.isLatest === nextProps.isLatest
-  } catch (error) {
-    // If comparison fails, force re-render for safety
-    logger.warn('MagazineCard comparison failed, forcing re-render', {
-      component: 'MagazineCard',
-      operation: 'memoComparison',
-      error: error instanceof Error ? error.message : String(error)
-    })
-    return false
-  }
+  return (
+    prevProps.isLatest === nextProps.isLatest &&
+    prevProps.magazine?.id === nextProps.magazine?.id &&
+    prevProps.magazine?.title === nextProps.magazine?.title &&
+    prevProps.magazine?.cover_image_url === nextProps.magazine?.cover_image_url &&
+    prevProps.magazine?.issue_number === nextProps.magazine?.issue_number
+  )
 })

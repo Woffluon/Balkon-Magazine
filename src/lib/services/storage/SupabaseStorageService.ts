@@ -201,35 +201,51 @@ export class SupabaseStorageService implements IStorageService {
     const endTimer = logger.startTimer('storage.list')
     
     try {
-      return await withRetry(
-        async () => {
-          const { data, error } = await this.client.storage
-            .from(this.bucketName)
-            .list(prefix, {
-              limit: options?.limit ?? 1000,
-              offset: options?.offset ?? 0
-            })
+      const pageSize = options?.limit ?? 1000
+      let currentOffset = options?.offset ?? 0
+      const allFiles: StorageFile[] = []
 
-          if (error) {
-            const { ErrorHandler } = await import('@/lib/errors/errorHandler')
-            throw ErrorHandler.handleStorageError(error, 'list', prefix)
+      while (true) {
+        const pageData = await withRetry(
+          async () => {
+            const { data, error } = await this.client.storage
+              .from(this.bucketName)
+              .list(prefix, {
+                limit: pageSize,
+                offset: currentOffset
+              })
+
+            if (error) {
+              const { ErrorHandler } = await import('@/lib/errors/errorHandler')
+              throw ErrorHandler.handleStorageError(error, 'list', prefix)
+            }
+
+            return data ?? []
+          },
+          {
+            maxAttempts: 3,
+            initialDelay: 1000,
+            backoffMultiplier: 2
           }
+        )
 
-          const files = (data ?? []).map(item => ({
-            name: item.name,
-            id: item.id ?? null,
-            path: prefix ? `${prefix}/${item.name}` : item.name
-          }))
+        const mapped = pageData.map(item => ({
+          name: item.name,
+          id: item.id ?? null,
+          path: prefix ? `${prefix}/${item.name}` : item.name
+        }))
 
-          // Validate data with runtime type guard
-          return assertStorageFileArray(files)
-        },
-        {
-          maxAttempts: 3,
-          initialDelay: 1000,
-          backoffMultiplier: 2
+        // Validate data with runtime type guard
+        allFiles.push(...assertStorageFileArray(mapped))
+
+        if (pageData.length < pageSize) {
+          break
         }
-      )
+
+        currentOffset += pageData.length
+      }
+
+      return allFiles
     } finally {
       endTimer()
     }

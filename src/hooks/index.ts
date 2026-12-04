@@ -11,8 +11,6 @@ export { useSupabaseClient } from './useSupabaseClient'
 // Upload functionality hooks
 export { useUploadForm } from './useUploadForm'
 export { useUploadProgress } from './useUploadProgress'
-export { useUploadLogs } from './useUploadLogs'
-export { useStorageService } from './useStorageService'
 export { useFileUpload } from './useFileUpload'
 export type { UseFileUploadOptions, UseFileUploadReturn } from './useFileUpload'
 export { usePDFProcessor } from './usePDFProcessor'

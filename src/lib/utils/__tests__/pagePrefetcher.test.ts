@@ -7,6 +7,7 @@ import {
   isLowPowerOrSaveData,
   decodedCache,
   clearDecodedCache,
+  MAX_DECODED_CACHE_SIZE,
 } from '../pagePrefetcher'
 
 describe('pagePrefetcher', () => {
@@ -217,6 +218,30 @@ describe('pagePrefetcher', () => {
       resolveFirst()
       assert.deepStrictEqual(await Promise.all([firstPromise, secondPromise]), [true, true])
     })
+
+    it('evicts oldest entries when decodedCache exceeds MAX_DECODED_CACHE_SIZE', async () => {
+      class MockImage {
+        src = ''
+        async decode() {
+          return Promise.resolve()
+        }
+      }
+      globalThis.Image = MockImage as unknown as typeof Image
+
+      const totalToDecode = MAX_DECODED_CACHE_SIZE + 5
+      for (let i = 0; i < totalToDecode; i++) {
+        const ok = await decodeImage(`https://example.com/lru-${i}.jpg`)
+        assert.strictEqual(ok, true)
+      }
+
+      assert.strictEqual(decodedCache.size, MAX_DECODED_CACHE_SIZE)
+      for (let i = 0; i < 5; i++) {
+        assert.strictEqual(decodedCache.has(`https://example.com/lru-${i}.jpg`), false)
+      }
+      for (let i = 5; i < totalToDecode; i++) {
+        assert.strictEqual(decodedCache.has(`https://example.com/lru-${i}.jpg`), true)
+      }
+    })
   })
 
   describe('prefetchSlidingWindow', () => {
@@ -347,6 +372,31 @@ describe('pagePrefetcher', () => {
       assert.deepStrictEqual(decodeOrder, expectedPriorityOrder)
       assert.strictEqual(maxInFlight, 1)
     })
+
+    it('stops starting new decodes when AbortSignal is aborted', async () => {
+      const controller = new AbortController()
+      const decoded: string[] = []
+
+      class SlowImage {
+        src = ''
+        async decode() {
+          decoded.push(this.src)
+          controller.abort()
+          await new Promise((resolve) => setTimeout(resolve, 10))
+        }
+      }
+      globalThis.Image = SlowImage as unknown as typeof Image
+
+      const prefetched = await prefetchSlidingWindow(urls, 0, {
+        ahead: 4,
+        behind: 0,
+        concurrency: 1,
+        signal: controller.signal,
+      })
+
+      assert.deepStrictEqual(decoded, [urls[0]])
+      assert.deepStrictEqual(prefetched, [urls[0]])
+    })
   })
 
   describe('idlePrefetchAllPages', () => {
@@ -383,6 +433,50 @@ describe('pagePrefetcher', () => {
       // Wait another 120ms and verify no more pages were processed
       await new Promise(resolve => setTimeout(resolve, 120))
       assert.strictEqual(decodedCache.size, sizeAfterCancel)
+    })
+
+    it('processes at most one decode per idle slice even when didTimeout is true', async () => {
+      const originalWindow = (globalThis as { window?: unknown }).window
+      const queuedCallbacks: Array<(deadline: { timeRemaining: () => number; didTimeout: boolean }) => void> = []
+      let decodeCount = 0
+
+      class MockImage {
+        src = ''
+        async decode() {
+          decodeCount++
+          return Promise.resolve()
+        }
+      }
+      globalThis.Image = MockImage as unknown as typeof Image
+
+      ;(globalThis as { window?: unknown }).window = {
+        requestIdleCallback: (cb: (deadline: { timeRemaining: () => number; didTimeout: boolean }) => void) => {
+          queuedCallbacks.push(cb)
+          return queuedCallbacks.length
+        },
+        cancelIdleCallback: () => {},
+      }
+
+      try {
+        const cancel = idlePrefetchAllPages(urls, 0)
+        assert.strictEqual(queuedCallbacks.length, 1)
+
+        // Fire first idle slice with didTimeout: true and 0 remaining time
+        queuedCallbacks[0]({ timeRemaining: () => 0, didTimeout: true })
+        await new Promise((resolve) => setTimeout(resolve, 10))
+
+        // Only a single image should have been decoded in that slice, then next slice queued
+        assert.strictEqual(decodeCount, 1)
+        assert.strictEqual(queuedCallbacks.length, 2)
+
+        cancel()
+      } finally {
+        if (originalWindow === undefined) {
+          delete (globalThis as { window?: unknown }).window
+        } else {
+          ;(globalThis as { window?: unknown }).window = originalWindow
+        }
+      }
     })
   })
 })

@@ -26,6 +26,7 @@ export function isMagazine(value: unknown): value is Magazine {
     typeof magazineObject.issue_number === 'number' &&
     typeof magazineObject.publication_date === 'string' &&
     typeof magazineObject.is_published === 'boolean' &&
+    typeof magazineObject.version === 'number' &&
     (magazineObject.cover_image_url === undefined || magazineObject.cover_image_url === null || typeof magazineObject.cover_image_url === 'string') &&
     (magazineObject.pdf_url === undefined || magazineObject.pdf_url === null || typeof magazineObject.pdf_url === 'string') &&
     (magazineObject.page_count === undefined || magazineObject.page_count === null || typeof magazineObject.page_count === 'number') &&

@@ -1,4 +1,4 @@
-import { useEffect, useCallback } from 'react'
+import { useCallback } from 'react'
 import { logger } from '@/lib/services/Logger'
 import { UploadStateSchema } from '@/lib/utils/storageValidation'
 import type { UploadState } from '@/lib/utils/storageValidation'
@@ -68,7 +68,8 @@ function sanitizeUploadState(state: UploadState): UploadState {
  * }
  * ```
  */
-export function useUploadPersistence(busy: boolean): UseUploadPersistenceReturn {
+export function useUploadPersistence(_busy: boolean = false): UseUploadPersistenceReturn {
+  void _busy
   /**
    * Saves upload state to sessionStorage
    * 
@@ -140,38 +141,6 @@ export function useUploadPersistence(busy: boolean): UseUploadPersistenceReturn 
       })
     }
   }, [])
-
-  /**
-   * Auto-save on visibility change
-   * 
-   * When the page becomes hidden (user switches tabs, minimizes browser),
-   * automatically save the current state if an upload is in progress.
-   * This prevents data loss if the browser crashes or is closed.
-   */
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      try {
-        if (document.hidden && busy) {
-          // Page is being hidden and upload is in progress
-          // The parent component should provide the current state
-          // This is handled by the parent calling saveState directly
-          // This effect just ensures the listener is set up
-        }
-      } catch (error) {
-        // Handle any unexpected errors during visibility change
-        logger.error('Error in visibility change handler', {
-          error,
-          operation: 'visibility_change_handler'
-        })
-      }
-    }
-
-    document.addEventListener('visibilitychange', handleVisibilityChange)
-
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange)
-    }
-  }, [busy])
 
   return {
     saveState,

@@ -6,7 +6,7 @@ import type { IMagazineRepository } from '@/lib/repositories/IMagazineRepository
 import type { FileProcessorFactory } from '@/lib/processors/FileProcessorFactory'
 import { STORAGE_PATHS } from '@/lib/constants/storage'
 import { UPLOAD_CONFIG } from '@/lib/constants/upload'
-import { createStandardizedPromise } from '@/lib/utils/asyncPatterns'
+import { withRetry } from '@/lib/utils/retry'
 import {
   validatePDF,
   validateImage,
@@ -66,24 +66,41 @@ export class UploadService {
     if (cover) {
       await this.validateImageFile(cover)
     }
-    
-    // Process PDF to pages
-    const pages = await this.processPDFToPages(pdf, issueNumber, onPageProgress, onPdfProcessing)
-    
-    // Handle cover (custom or auto-generated from first page)
-    const coverUrl = await this.handleCover(cover, pages[0], issueNumber, onCoverProgress)
-    
-    // Create database record
-    const magazineDto: CreateMagazineDto = {
-      title,
-      issue_number: issueNumber,
-      publication_date: publicationDate,
-      cover_image_url: coverUrl,
-      page_count: pages.length,
-      is_published: true
+
+    const uploadedPaths: string[] = []
+
+    try {
+      // Process PDF to pages
+      const pages = await this.processPDFToPages(pdf, issueNumber, onPageProgress, onPdfProcessing, uploadedPaths)
+      
+      // Handle cover (custom or auto-generated from first page)
+      const coverUrl = await this.handleCover(cover, pages[0], issueNumber, onCoverProgress, uploadedPaths)
+      
+      // Create database record
+      const magazineDto: CreateMagazineDto = {
+        title,
+        issue_number: issueNumber,
+        publication_date: publicationDate,
+        cover_image_url: coverUrl,
+        page_count: pages.length,
+        is_published: true
+      }
+      
+      return await this.magazineRepository.create(magazineDto)
+    } catch (error) {
+      if (uploadedPaths.length > 0) {
+        try {
+          await this.storageService.delete(uploadedPaths)
+        } catch (cleanupError) {
+          logger.error('Failed to clean up uploaded paths after uploadMagazine failure', {
+            issueNumber,
+            pathCount: uploadedPaths.length,
+            error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+          })
+        }
+      }
+      throw error
     }
-    
-    return await this.magazineRepository.create(magazineDto)
   }
 
   /**
@@ -156,7 +173,8 @@ export class UploadService {
     pdf: File,
     issueNumber: number,
     onProgress?: (done: number, total: number) => void,
-    onPdfProcessing?: (current: number, total: number) => void
+    onPdfProcessing?: (current: number, total: number) => void,
+    uploadedPaths?: string[]
   ): Promise<ProcessedPage[]> {
     // Get appropriate processor for the PDF file
     const processor = await this.fileProcessorFactory.getProcessor(pdf)
@@ -189,7 +207,7 @@ export class UploadService {
     }
     
     // Now upload pages in parallel batches
-    await this.uploadPagesInBatches(pages, onProgress)
+    await this.uploadPagesInBatches(pages, onProgress, uploadedPaths)
     
     return pages
   }
@@ -215,7 +233,8 @@ export class UploadService {
    */
   private async uploadPagesInBatches(
     pages: ProcessedPage[],
-    onProgress?: (done: number, total: number) => void
+    onProgress?: (done: number, total: number) => void,
+    uploadedPaths?: string[]
   ): Promise<void> {
     // Concurrency limit for parallel uploads - configurable via UPLOAD_CONFIG
     const CONCURRENT_UPLOADS = UPLOAD_CONFIG.LIMITS.CONCURRENT_UPLOADS
@@ -239,6 +258,9 @@ export class UploadService {
             try {
               // Upload with retry logic
               await this.uploadPageWithRetry(page)
+              if (uploadedPaths && page.path) {
+                uploadedPaths.push(page.path)
+              }
               return { success: true, pageNumber: page.pageNumber }
             } catch (error) {
               return {
@@ -365,49 +387,25 @@ export class UploadService {
     page: ProcessedPage,
     maxRetries: number = 3
   ): Promise<void> {
-    let lastError: Error = new Error('Upload failed after retries')
-    
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        await this.storageService.upload(page.path!, page.blob, {
+    const pagePath = page.path
+    if (!pagePath) {
+      throw new Error(`Missing storage path for page ${page.pageNumber}`)
+    }
+
+    await withRetry(
+      async () => {
+        await this.storageService.upload(pagePath, page.blob, {
           contentType: UPLOAD_CONFIG.IMAGE.FORMAT,
           upsert: true
         })
-        // Success - exit retry loop
-        return
-      } catch (error) {
-        // Storage service already throws StorageError, so we can use it directly
-        lastError = error instanceof Error ? error : new Error('Unknown error')
-        
-        // If this was the last attempt, throw the error
-        if (attempt === maxRetries) {
-          break
-        }
-        
-        // Exponential backoff: wait 1s, 2s, 4s, etc.
-        const delayMs = 1000 * Math.pow(2, attempt - 1)
-        await createStandardizedPromise<void>(
-          (resolve) => {
-            const timer = setTimeout(() => resolve(), delayMs)
-            return () => clearTimeout(timer)
-          },
-          {
-            timeout: delayMs + 1000, // Add buffer for timeout
-            context: { 
-              operation: 'retryDelay', 
-              component: 'UploadService',
-              attempt,
-              delayMs,
-              pageNumber: page.pageNumber
-            }
-          }
-        )
+      },
+      {
+        maxAttempts: maxRetries,
+        initialDelay: 1000,
+        maxDelay: 10000,
+        backoffMultiplier: 2
       }
-    }
-    
-    // If we get here, all retries failed
-    // The error is already a StorageError from the storage service
-    throw lastError
+    )
   }
 
   /**
@@ -431,7 +429,8 @@ export class UploadService {
     customCover: File | null,
     firstPage: ProcessedPage,
     issueNumber: number,
-    onProgress?: (percent: number) => void
+    onProgress?: (percent: number) => void,
+    uploadedPaths?: string[]
   ): Promise<string> {
     const coverPath = STORAGE_PATHS.getCoverPath(issueNumber)
     
@@ -440,43 +439,48 @@ export class UploadService {
       onProgress(0)
     }
     
-    try {
-      if (customCover) {
-        // Process custom cover image
-        const processor = await this.fileProcessorFactory.getProcessor(customCover)
-        const result = await processor.process(customCover, {
-          quality: UPLOAD_CONFIG.IMAGE.WEBP_QUALITY
-        })
-        
-        // Report processing complete
-        if (onProgress) {
-          onProgress(50)
-        }
-        
-        // Upload custom cover - storage service throws StorageError on failure
-        await this.storageService.upload(coverPath, result.blob, {
-          contentType: UPLOAD_CONFIG.IMAGE.FORMAT,
-          upsert: true
-        })
-      } else {
-        // Use first page as cover - storage service throws StorageError on failure
-        await this.storageService.upload(coverPath, firstPage.blob, {
-          contentType: UPLOAD_CONFIG.IMAGE.FORMAT,
-          upsert: true
-        })
-      }
-      
-      // Report upload complete
+    let coverBlob: Blob
+    if (customCover) {
+      // Process custom cover image
+      const processor = await this.fileProcessorFactory.getProcessor(customCover)
+      const result = await processor.process(customCover, {
+        quality: UPLOAD_CONFIG.IMAGE.WEBP_QUALITY
+      })
+      coverBlob = result.blob
+
+      // Report processing complete
       if (onProgress) {
-        onProgress(100)
+        onProgress(50)
       }
-      
-      // Return public URL for the cover
-      return this.storageService.getPublicUrl(coverPath)
-    } catch (error) {
-      // Storage service already throws StorageError with proper context
-      // Just re-throw to propagate up the call stack
-      throw error
+    } else {
+      coverBlob = firstPage.blob
     }
+
+    await withRetry(
+      async () => {
+        await this.storageService.upload(coverPath, coverBlob, {
+          contentType: UPLOAD_CONFIG.IMAGE.FORMAT,
+          upsert: true
+        })
+      },
+      {
+        maxAttempts: 3,
+        initialDelay: 1000,
+        maxDelay: 10000,
+        backoffMultiplier: 2
+      }
+    )
+
+    if (uploadedPaths) {
+      uploadedPaths.push(coverPath)
+    }
+      
+    // Report upload complete
+    if (onProgress) {
+      onProgress(100)
+    }
+      
+    // Return public URL for the cover
+    return this.storageService.getPublicUrl(coverPath)
   }
 }

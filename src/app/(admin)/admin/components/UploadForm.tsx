@@ -8,6 +8,7 @@ import { UPLOAD_LIMITS } from '@/lib/constants/upload'
 import {
   FILE_SIZE_LIMITS,
   ALLOWED_MIME_TYPES,
+  validateFileSize,
   validatePDF as validatePDFMagic,
   validateImage,
 } from '@/lib/services/fileValidation'
@@ -104,9 +105,10 @@ async function validatePDF(file: File): Promise<FileValidationState> {
     }
   }
 
-  if (file.size > UPLOAD_LIMITS.MAX_CLIENT_FILE_SIZE) {
+  const sizeValidation = await validateFileSize(file, UPLOAD_LIMITS.MAX_CLIENT_FILE_SIZE)
+  if (!sizeValidation.valid) {
     return {
-      error: t('validation.pdfSizeLimit'),
+      error: file.size <= 0 ? (sizeValidation.error ?? t('validation.pdfInvalidFile')) : t('validation.pdfSizeLimit'),
       fileName: null,
       fileSize: null,
       isValid: false,
@@ -142,9 +144,10 @@ async function validateCover(file: File): Promise<FileValidationState> {
     }
   }
 
-  if (file.size > FILE_SIZE_LIMITS.IMAGE) {
+  const sizeValidation = await validateFileSize(file, FILE_SIZE_LIMITS.IMAGE)
+  if (!sizeValidation.valid) {
     return {
-      error: t('validation.coverSizeLimit'),
+      error: file.size <= 0 ? (sizeValidation.error ?? t('validation.coverInvalidType')) : t('validation.coverSizeLimit'),
       fileName: null,
       fileSize: null,
       isValid: false,
@@ -216,7 +219,8 @@ export function UploadForm({
   const showPdfRequiredError = showValidationErrors && !hasPdfSelected && !pdfValidation.error
 
   const handlePdfChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0] ?? null
+    const input = e.currentTarget
+    const file = input.files?.[0] ?? null
 
     if (!file) {
       setPdfValidation({
@@ -236,12 +240,13 @@ export function UploadForm({
       onPdfChange(file)
     } else {
       onPdfChange(null)
-      e.target.value = ''
+      input.value = ''
     }
   }
 
   const handleCoverChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0] ?? null
+    const input = e.currentTarget
+    const file = input.files?.[0] ?? null
 
     if (!file) {
       setCoverValidation({
@@ -261,7 +266,7 @@ export function UploadForm({
       onCoverChange(file)
     } else {
       onCoverChange(null)
-      e.target.value = ''
+      input.value = ''
     }
   }
 

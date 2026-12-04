@@ -35,7 +35,7 @@ export function AdminDashboardClient({ magazines }: AdminDashboardClientProps) {
         </div>
 
         <div className="shrink-0">
-          <UploadDialog />
+          <UploadDialog existingMagazines={magazines} />
         </div>
       </div>
 

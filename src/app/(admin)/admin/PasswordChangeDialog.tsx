@@ -35,6 +35,7 @@ export function PasswordChangeDialog({ open, onOpenChange }: PasswordChangeDialo
   const [showConfirmPassword, setShowConfirmPassword] = useState(false)
 
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const isMountedRef = useRef(true)
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current !== null) {
@@ -44,7 +45,9 @@ export function PasswordChangeDialog({ open, onOpenChange }: PasswordChangeDialo
   }
 
   useEffect(() => {
+    isMountedRef.current = true
     return () => {
+      isMountedRef.current = false
       clearCloseTimer()
     }
   }, [])
@@ -82,6 +85,8 @@ export function PasswordChangeDialog({ open, onOpenChange }: PasswordChangeDialo
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
 
+    if (isLoading || success) return
+
     clearCloseTimer()
     setError(null)
     setSuccess(false)
@@ -95,11 +100,13 @@ export function PasswordChangeDialog({ open, onOpenChange }: PasswordChangeDialo
     setIsLoading(true)
     try {
       const result = await changePassword(currentPassword, newPassword)
+      if (!isMountedRef.current) return
 
       if (result.success) {
         setSuccess(true)
         toast.success(t('password.successMessage'))
         closeTimerRef.current = setTimeout(() => {
+          if (!isMountedRef.current) return
           resetFormState()
           onOpenChange(false)
         }, 1200)
@@ -107,9 +114,13 @@ export function PasswordChangeDialog({ open, onOpenChange }: PasswordChangeDialo
         setError(result.error || t('errors.unknown'))
       }
     } catch {
-      setError(t('errors.unknown'))
+      if (isMountedRef.current) {
+        setError(t('errors.unknown'))
+      }
     } finally {
-      setIsLoading(false)
+      if (isMountedRef.current) {
+        setIsLoading(false)
+      }
     }
   }
 
@@ -142,14 +153,14 @@ export function PasswordChangeDialog({ open, onOpenChange }: PasswordChangeDialo
                   type={showCurrentPassword ? 'text' : 'password'}
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
-                  disabled={isLoading}
+                  disabled={isLoading || success}
                   className="pr-11"
                   autoComplete="current-password"
                 />
                 <button
                   type="button"
                   onClick={() => setShowCurrentPassword((prev) => !prev)}
-                  disabled={isLoading}
+                  disabled={isLoading || success}
                   aria-label={
                     showCurrentPassword ? t('auth.hidePassword') : t('auth.showPassword')
                   }
@@ -174,14 +185,14 @@ export function PasswordChangeDialog({ open, onOpenChange }: PasswordChangeDialo
                   type={showNewPassword ? 'text' : 'password'}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  disabled={isLoading}
+                  disabled={isLoading || success}
                   className="pr-11"
                   autoComplete="new-password"
                 />
                 <button
                   type="button"
                   onClick={() => setShowNewPassword((prev) => !prev)}
-                  disabled={isLoading}
+                  disabled={isLoading || success}
                   aria-label={
                     showNewPassword ? t('auth.hidePassword') : t('auth.showPassword')
                   }
@@ -206,14 +217,14 @@ export function PasswordChangeDialog({ open, onOpenChange }: PasswordChangeDialo
                   type={showConfirmPassword ? 'text' : 'password'}
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
-                  disabled={isLoading}
+                  disabled={isLoading || success}
                   className="pr-11"
                   autoComplete="new-password"
                 />
                 <button
                   type="button"
                   onClick={() => setShowConfirmPassword((prev) => !prev)}
-                  disabled={isLoading}
+                  disabled={isLoading || success}
                   aria-label={
                     showConfirmPassword ? t('auth.hidePassword') : t('auth.showPassword')
                   }
@@ -262,7 +273,7 @@ export function PasswordChangeDialog({ open, onOpenChange }: PasswordChangeDialo
             <Button
               type="submit"
               variant="default"
-              disabled={isLoading}
+              disabled={isLoading || success}
               aria-busy={isLoading}
               className="w-full sm:w-auto"
             >

@@ -2,7 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { IStorageService } from './IStorageService'
 import { SupabaseStorageService } from './SupabaseStorageService'
 import { R2StorageService } from './R2StorageService'
-import { env } from '@/lib/env'
+import { env } from '@/lib/config/env'
 
 /**
  * Storage Provider Factory

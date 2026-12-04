@@ -1,3 +1,4 @@
+// Kullanım: pnpm exec tsx --env-file=.env.local configure-r2-cors.ts
 import { S3Client, PutBucketCorsCommand } from "@aws-sdk/client-s3";
 
 const {
@@ -9,7 +10,7 @@ const {
 } = process.env;
 
 if (!R2_ACCESS_KEY_ID || !R2_SECRET_ACCESS_KEY || !R2_ACCOUNT_ID || !R2_BUCKET_NAME) {
-  console.error("Hata: Gerekli ortam değişkenleri eksik! (.env.local kontrol edin)");
+  console.error("Hata: Gerekli ortam değişkenleri eksik! (.env.local kontrol edin ve `pnpm exec tsx --env-file=.env.local configure-r2-cors.ts` ile çalıştırın)");
   process.exit(1);
 }
 
@@ -29,7 +30,14 @@ async function configureCORS() {
     .split(',')
     .map((origin) => origin.trim())
     .filter((origin) => origin.length > 0)
-    .map((origin) => new URL(origin).origin);
+    .map((origin) => {
+      try {
+        return new URL(origin).origin;
+      } catch {
+        console.error(`Hata: Geçersiz CORS origin URL değeri: "${origin}"`);
+        process.exit(1);
+      }
+    });
 
   const corsRules = [
     {

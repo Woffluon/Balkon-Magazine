@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useCallback, useEffect, useMemo } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { AlertCircle, CheckCircle2, Loader2, Plus } from 'lucide-react'
@@ -28,13 +28,11 @@ import {
   validateTitleValue,
 } from './components/UploadForm'
 import { UploadLogs } from './components/UploadLogs'
-import { SupabaseMagazineRepository } from '@/lib/repositories/SupabaseMagazineRepository'
-import { saveUploadLog } from './actions'
-import { useSupabaseClient } from '@/hooks/useSupabaseClient'
+import { saveUploadLog, addMagazineRecord, cleanupUploadedPaths } from './actions'
 import { ImageProcessor } from '@/lib/processors/ImageProcessor'
 import { categorizeError, showError, showSuccess } from '@/lib/utils/uploadErrors'
 import { logger } from '@/lib/services/Logger'
-import { IdempotencyManager } from '@/lib/services/IdempotencyManager'
+import { STORAGE_PATHS } from '@/lib/constants/storage'
 import { APP_CONFIG } from '@/lib/config/app-config'
 import { AppError, ProcessingError, StorageError, DatabaseError } from '@/lib/errors/AppError'
 import { formatNumberTR } from '@/lib/formatters/tr'
@@ -54,24 +52,29 @@ interface ErrorState {
 
 type UploadStage = 'info' | 'process' | 'upload' | 'completed'
 
-export default function UploadDialog() {
+interface UploadDialogProps {
+  existingMagazines?: Magazine[]
+}
+
+export default function UploadDialog({ existingMagazines = [] }: UploadDialogProps) {
   const [isDialogOpen, setIsDialogOpen] = useState(false)
   const [isUploadInProgress, setIsUploadInProgress] = useState(false)
   const [uploadStage, setUploadStage] = useState<UploadStage>('info')
   const [showValidationErrors, setShowValidationErrors] = useState(false)
-  const [existingMagazines, setExistingMagazines] = useState<Magazine[]>([])
   const [errorState, setErrorState] = useState<ErrorState>({
     hasError: false,
     errorMessage: '',
     errorType: 'unknown',
   })
-  const [idempotencyKey, setIdempotencyKey] = useState<string>('')
   const [isUploadCompleted, setIsUploadCompleted] = useState(false)
   const [completedIssueNumber, setCompletedIssueNumber] = useState<number | null>(null)
   const [formResetKey, setFormResetKey] = useState(0)
   const router = useRouter()
 
-  const idempotencyManager = useMemo(() => new IdempotencyManager(), [])
+  const uploadedPathsRef = useRef<string[]>([])
+  const lastSuccessfulPageRef = useRef<number>(-1)
+  const coverDoneRef = useRef<boolean>(false)
+  const processedPagesRef = useRef<{ file: File; pages: Blob[]; totalPages: number } | null>(null)
 
   const { formState, updateField, reset: resetForm, validate } = useUploadForm()
   const {
@@ -84,81 +87,60 @@ export default function UploadDialog() {
     getOverallProgress,
     getLogsAsString,
   } = useUploadProgress()
-  const supabase = useSupabaseClient()
 
   const { request: requestWakeLock, release: releaseWakeLock } = useWakeLock(false)
   const { processPDF } = usePDFProcessor()
   const { uploadFile: uploadToStorage } = useFileUpload()
   const { saveState, loadState, clearState } = useUploadPersistence(isUploadInProgress)
 
-  const startIdempotencySession = useCallback(() => {
-    const key = idempotencyManager.generateKey()
-    setIdempotencyKey(key)
+  const cleanupOrphanedUploads = useCallback(async () => {
+    const paths = [...uploadedPathsRef.current]
+    if (paths.length === 0) return
 
-    const wasAlreadyCompleted = idempotencyManager.isCompleted(key)
-    setIsUploadCompleted(wasAlreadyCompleted)
-
-    if (wasAlreadyCompleted) {
-      addLog('Bu yükleme oturumu daha önce tamamlanmış.')
-    }
-  }, [idempotencyManager, addLog])
-
-  const reset = useCallback(
-    (reopenSession = false) => {
-      resetForm()
-      resetProgress()
-      clearState()
-      setFormResetKey((prev) => prev + 1)
-      setShowValidationErrors(false)
-      setUploadStage('info')
-      setCompletedIssueNumber(null)
-      setErrorState({
-        hasError: false,
-        errorMessage: '',
-        errorType: 'unknown',
+    uploadedPathsRef.current = []
+    try {
+      await cleanupUploadedPaths(paths)
+    } catch (cleanupError) {
+      logger.warn('Failed to clean up orphaned uploaded paths', {
+        operation: 'cleanup_uploaded_paths',
+        component: 'UploadDialog',
+        pathCount: paths.length,
+        error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
       })
-
-      if (idempotencyKey && isUploadCompleted) {
-        idempotencyManager.clear(idempotencyKey)
-      }
-
-      if (reopenSession) {
-        startIdempotencySession()
-      } else {
-        setIdempotencyKey('')
-        setIsUploadCompleted(false)
-      }
-    },
-    [
-      resetForm,
-      resetProgress,
-      clearState,
-      idempotencyKey,
-      isUploadCompleted,
-      idempotencyManager,
-      startIdempotencySession,
-    ]
-  )
-
-  useEffect(() => {
-    if (isDialogOpen) {
-      const fetchMagazines = async () => {
-        try {
-          const magazineRepository = new SupabaseMagazineRepository(supabase)
-          const magazines = await magazineRepository.findAll()
-          setExistingMagazines(magazines)
-        } catch (error) {
-          logger.error('Failed to fetch magazines', {
-            operation: 'fetch_magazines',
-            component: 'UploadDialog',
-            error: error instanceof Error ? error.message : String(error),
-          })
-          setExistingMagazines([])
-        }
-      }
-      fetchMagazines()
     }
-  }, [isDialogOpen, supabase])
+  }, [])
+
+  const reset = useCallback(() => {
+    if (!isUploadCompleted && uploadedPathsRef.current.length > 0) {
+      void cleanupOrphanedUploads()
+    } else {
+      uploadedPathsRef.current = []
+    }
+
+    lastSuccessfulPageRef.current = -1
+    coverDoneRef.current = false
+    processedPagesRef.current = null
+
+    resetForm()
+    resetProgress()
+    clearState()
+    setFormResetKey((prev) => prev + 1)
+    setShowValidationErrors(false)
+    setUploadStage('info')
+    setCompletedIssueNumber(null)
+    setIsUploadCompleted(false)
+    setErrorState({
+      hasError: false,
+      errorMessage: '',
+      errorType: 'unknown',
+    })
+  }, [
+    isUploadCompleted,
+    cleanupOrphanedUploads,
+    resetForm,
+    resetProgress,
+    clearState,
+  ])
 
   useEffect(() => {
     const savedState = loadState()
@@ -196,11 +178,6 @@ export default function UploadDialog() {
 
     if (isUploadCompleted) {
       addLog('Bu yükleme işlemi tamamlandı. Yeni yükleme için pencereyi kapatıp tekrar açın veya Yeni Yükleme düğmesine basın.')
-      return false
-    }
-
-    if (!idempotencyKey) {
-      addLog(t('errors.sessionStartFailed'), 'error')
       return false
     }
 
@@ -253,29 +230,30 @@ export default function UploadDialog() {
   ): Promise<{ pages: Blob[]; totalPages: number }> {
     setUploadStage('process')
 
-    if (
-      errorState.failedAt &&
-      errorState.failedAt !== 'pdf_processing' &&
-      progress.totalPages > 0
-    ) {
-      addLog('PDF dosyası yeniden hazırlanıyor...')
-      const result = await processPDF(formState.pdf!, {
-        onProgress: (current, total) => {
-          addLog(`Sayfa ${current}/${total} işleniyor...`, 'progress')
-        },
-      })
-      return { pages: result.pages, totalPages: result.totalPages }
+    if (processedPagesRef.current && processedPagesRef.current.file === formState.pdf) {
+      addLog('Önceden işlenmiş PDF sayfaları kullanılıyor...')
+      return {
+        pages: processedPagesRef.current.pages,
+        totalPages: processedPagesRef.current.totalPages,
+      }
     }
 
     addLog('Yükleme işlemi başlatılıyor...')
     addLog('PDF dosyası hazırlanıyor...')
 
     try {
-      const result = await processPDF(formState.pdf!, {
+      const pdfFile = formState.pdf!
+      const result = await processPDF(pdfFile, {
         onProgress: (current, total) => {
           addLog(`Sayfa ${current}/${total} işleniyor...`, 'progress')
         },
       })
+
+      processedPagesRef.current = {
+        file: pdfFile,
+        pages: result.pages,
+        totalPages: result.totalPages,
+      }
 
       addLog(`PDF işleme tamamlandı: ${result.totalPages} sayfa`, 'success')
       return { pages: result.pages, totalPages: result.totalPages }
@@ -293,29 +271,34 @@ export default function UploadDialog() {
   async function uploadCoverImage(issueNumber: number): Promise<void> {
     setUploadStage('upload')
 
-    if (!formState.cover || progress.coverDone) {
-      if (progress.coverDone) {
+    if (!formState.cover || coverDoneRef.current) {
+      if (coverDoneRef.current) {
         addLog('Kapak görseli daha önce yüklendi, atlanıyor...', 'info')
       }
       return
     }
 
     addLog('Kapak görseli yükleniyor...', 'progress')
-    const coverPath = `${issueNumber}/${APP_CONFIG.storage.fileNaming.coverFilename}`
+    const coverPath = STORAGE_PATHS.getCoverPath(issueNumber)
 
     try {
       const processor = new ImageProcessor()
       const result = await processor.process(formState.cover)
       await uploadToStorage(coverPath, result.blob)
+      coverDoneRef.current = true
+      if (!uploadedPathsRef.current.includes(coverPath)) {
+        uploadedPathsRef.current.push(coverPath)
+      }
       updateCoverProgress(100, true)
       addLog('Kapak görseli yüklendi.', 'success')
     } catch (error) {
+      const isRetryable = error instanceof AppError ? error.isRetryable : true
       throw new StorageError(
         `Cover upload failed: ${error instanceof Error ? error.message : String(error)}`,
         'upload',
         coverPath,
-        'Kapak görseli yüklenemedi. Bağlantınızı kontrol edip tekrar deneyin.',
-        true,
+        error instanceof AppError ? error.userMessage : 'Kapak görseli yüklenemedi. Bağlantınızı kontrol edip tekrar deneyin.',
+        isRetryable,
         { originalError: error, issueNumber }
       )
     }
@@ -327,8 +310,7 @@ export default function UploadDialog() {
     issueNumber: number
   ): Promise<void> {
     setUploadStage('upload')
-    const startPage = errorState.lastSuccessfulPage ?? 0
-    const { pagePrefix, pagePadding, extension } = APP_CONFIG.storage.fileNaming
+    const startPage = lastSuccessfulPageRef.current + 1
 
     if (startPage > 0) {
       addLog(`Sayfa ${startPage + 1}/${totalPages} adımından devam ediliyor...`, 'progress')
@@ -337,24 +319,28 @@ export default function UploadDialog() {
     }
 
     for (let i = startPage; i < pages.length; i++) {
-      const pageNumber = String(i + 1).padStart(pagePadding, '0')
-      const pagePath = `${issueNumber}/pages/${pagePrefix}${pageNumber}${extension}`
+      const pagePath = STORAGE_PATHS.getPagePath(issueNumber, i + 1)
 
       try {
         await uploadToStorage(pagePath, pages[i])
+        lastSuccessfulPageRef.current = i
+        if (!uploadedPathsRef.current.includes(pagePath)) {
+          uploadedPathsRef.current.push(pagePath)
+        }
         updatePagesProgress(i + 1, totalPages)
         addLog(`Sayfa ${i + 1}/${totalPages} yüklendi.`, 'success')
 
         setErrorState((prev) => ({ ...prev, lastSuccessfulPage: i }))
       } catch (error) {
         await saveUploadState(issueNumber)
+        const isRetryable = error instanceof AppError ? error.isRetryable : true
 
         throw new StorageError(
           `Page ${i + 1} upload failed: ${error instanceof Error ? error.message : String(error)}`,
           'upload',
           pagePath,
-          `Sayfa ${i + 1} yüklenirken hata oluştu. Yükleme kaldığı yerden devam edebilir.`,
-          true,
+          error instanceof AppError ? error.userMessage : `Sayfa ${i + 1} yüklenirken hata oluştu. Yükleme kaldığı yerden devam edebilir.`,
+          isRetryable,
           { originalError: error, pageNumber: i + 1, totalPages, issueNumber }
         )
       }
@@ -366,22 +352,44 @@ export default function UploadDialog() {
     totalPages: number
   ): Promise<void> {
     addLog('Veritabanı kaydı oluşturuluyor...', 'progress')
-    const magazineRepository = new SupabaseMagazineRepository(supabase)
 
     try {
-      await magazineRepository.create({
-        title: formState.title.trim(),
-        issue_number: issueNumber,
-        publication_date: formState.date,
-        is_published: true,
-        cover_image_url: formState.cover
-          ? `${issueNumber}/${APP_CONFIG.storage.fileNaming.coverFilename}`
-          : undefined,
-        page_count: totalPages,
-      })
+      const formData = new FormData()
+      formData.append('title', formState.title.trim())
+      formData.append('issue_number', String(issueNumber))
+      formData.append('publication_date', formState.date)
+      formData.append('is_published', 'true')
+      formData.append('page_count', String(totalPages))
+      if (formState.cover) {
+        formData.append('cover_image_url', STORAGE_PATHS.getCoverPath(issueNumber))
+      }
+
+      const result = await addMagazineRecord(formData)
+      if (!result.success) {
+        const errorCode = result.error.code
+        const isRetryable =
+          errorCode !== 'VALIDATION_ERROR' &&
+          !errorCode.startsWith('VALIDATION_') &&
+          errorCode !== 'DATABASE_DUPLICATE_ENTRY' &&
+          errorCode !== 'AUTH_ERROR' &&
+          !errorCode.startsWith('AUTH_')
+
+        throw new DatabaseError(
+          result.error.message || 'Database record creation failed',
+          'insert',
+          'magazines',
+          result.error.userMessage || 'Veritabanı kaydı oluşturulurken hata oluştu. Lütfen tekrar deneyin.',
+          isRetryable,
+          { serverError: result.error, issueNumber, totalPages },
+          errorCode
+        )
+      }
 
       addLog('Dergi kaydı veritabanına eklendi.', 'success')
     } catch (error) {
+      if (error instanceof DatabaseError) {
+        throw error
+      }
       throw new DatabaseError(
         `Database record creation failed: ${error instanceof Error ? error.message : String(error)}`,
         'insert',
@@ -394,12 +402,14 @@ export default function UploadDialog() {
   }
 
   async function saveUploadState(issueNumber: number): Promise<void> {
+    const totalPages = processedPagesRef.current?.totalPages ?? progress.totalPages
+    const pagesDone = lastSuccessfulPageRef.current >= 0 ? lastSuccessfulPageRef.current + 1 : 0
     const state: UploadState = {
       title: formState.title,
       issue: issueNumber,
       date: formState.date,
-      coverProgress: progress.coverProgress,
-      pagesProgress: progress.pagesProgress,
+      coverProgress: coverDoneRef.current ? 100 : progress.coverProgress,
+      pagesProgress: totalPages > 0 ? (pagesDone / totalPages) * 100 : progress.pagesProgress,
       logs: [],
       isActive: true,
       startTime: Date.now(),
@@ -426,7 +436,11 @@ export default function UploadDialog() {
 
     addLog(`Sayı ${issueNumber} yayına hazır.`, 'success')
 
-    idempotencyManager.markCompleted(idempotencyKey)
+    uploadedPathsRef.current = []
+    lastSuccessfulPageRef.current = -1
+    coverDoneRef.current = false
+    processedPagesRef.current = null
+
     setIsUploadCompleted(true)
     setCompletedIssueNumber(issueNumber)
     setUploadStage('completed')
@@ -464,11 +478,14 @@ export default function UploadDialog() {
     let failedAt: ErrorState['failedAt'] = 'pages_upload'
     if (error instanceof ProcessingError) {
       failedAt = 'pdf_processing'
-    } else if (error instanceof StorageError && appError.message.includes('cover')) {
+    } else if (error instanceof StorageError && appError.message.toLowerCase().includes('cover')) {
       failedAt = 'cover_upload'
     } else if (error instanceof DatabaseError) {
       failedAt = 'database'
     }
+
+    const lastSuccessfulPage =
+      lastSuccessfulPageRef.current >= 0 ? lastSuccessfulPageRef.current : undefined
 
     logger.error('Upload error', {
       operation: 'magazine_upload',
@@ -476,13 +493,21 @@ export default function UploadDialog() {
       issueNumber,
       title: formState.title,
       failedAt,
-      lastSuccessfulPage: progress.pagesDone > 0 ? progress.pagesDone - 1 : undefined,
-      coverDone: progress.coverDone,
+      lastSuccessfulPage,
+      coverDone: coverDoneRef.current,
       error: appError.message,
       code: appError.code,
       userMessage: appError.userMessage,
       stack: error instanceof Error ? error.stack : undefined,
     })
+
+    if (!appError.isRetryable && uploadedPathsRef.current.length > 0) {
+      await cleanupOrphanedUploads()
+      lastSuccessfulPageRef.current = -1
+      coverDoneRef.current = false
+      updateCoverProgress(0, false)
+      updatePagesProgress(0, 0)
+    }
 
     const categorizedError = categorizeError(error)
 
@@ -491,7 +516,8 @@ export default function UploadDialog() {
       errorMessage: appError.userMessage,
       errorType: categorizedError.type,
       failedAt,
-      lastSuccessfulPage: progress.pagesDone > 0 ? progress.pagesDone - 1 : undefined,
+      lastSuccessfulPage:
+        lastSuccessfulPageRef.current >= 0 ? lastSuccessfulPageRef.current : undefined,
     })
 
     await saveUploadState(
@@ -534,29 +560,32 @@ export default function UploadDialog() {
         toast.warning(t('upload.closeWhileBusy'))
         return
       }
-      if (shouldOpen) {
-        if (!idempotencyKey) {
-          startIdempotencySession()
+      if (!shouldOpen) {
+        if (isUploadCompleted) {
+          reset()
+        } else {
+          if (uploadedPathsRef.current.length > 0) {
+            void cleanupOrphanedUploads()
+          }
+          lastSuccessfulPageRef.current = -1
+          coverDoneRef.current = false
+          processedPagesRef.current = null
+          clearState()
         }
-      } else if (isUploadCompleted) {
-        reset(false)
-      } else {
-        clearState()
       }
       setIsDialogOpen(shouldOpen)
     },
     [
       isUploadInProgress,
       isUploadCompleted,
-      idempotencyKey,
+      cleanupOrphanedUploads,
       clearState,
       reset,
-      startIdempotencySession,
     ]
   )
 
   const handleStartNewUpload = () => {
-    reset(true)
+    reset()
   }
 
   const steps: Array<{ key: UploadStage; number: number; label: string }> = [
@@ -656,10 +685,24 @@ export default function UploadDialog() {
             showValidationErrors={showValidationErrors}
             hasPdfSelected={formState.pdf !== null}
             onTitleChange={(value) => updateField('title', value)}
-            onIssueChange={(value) => updateField('issue', value)}
+            onIssueChange={(value) => {
+              if (uploadedPathsRef.current.length > 0 && !isUploadCompleted) {
+                void cleanupOrphanedUploads()
+              }
+              lastSuccessfulPageRef.current = -1
+              coverDoneRef.current = false
+              updateField('issue', value)
+            }}
             onDateChange={(value) => updateField('date', value)}
-            onPdfChange={(file) => updateField('pdf', file)}
-            onCoverChange={(file) => updateField('cover', file)}
+            onPdfChange={(file) => {
+              processedPagesRef.current = null
+              lastSuccessfulPageRef.current = -1
+              updateField('pdf', file)
+            }}
+            onCoverChange={(file) => {
+              coverDoneRef.current = false
+              updateField('cover', file)
+            }}
           />
 
           <UploadLogs
@@ -746,7 +789,7 @@ export default function UploadDialog() {
                       size="sm"
                       variant="outline"
                       onClick={() => {
-                        reset(true)
+                        reset()
                         addLog('İşlem iptal edildi ve ilerleme sıfırlandı.')
                       }}
                     >

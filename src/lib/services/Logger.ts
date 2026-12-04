@@ -14,6 +14,7 @@ export enum LogLevel {
  * Context object for structured logging
  */
 export interface LogContext {
+  skipSentry?: boolean
   [key: string]: unknown
 }
 
@@ -39,6 +40,7 @@ const PII_PATTERNS = {
 
 /**
  * PII field names to sanitize
+ * Note: 'url' and 'href' are intentionally excluded so sanitizeUrl() can strip query strings while preserving pathnames.
  */
 const PII_FIELD_NAMES = [
   'password',
@@ -55,31 +57,59 @@ const PII_FIELD_NAMES = [
   'ssn',
   'socialSecurity',
   'social_security',
+  'email',
+  'userEmail',
+  'authorization',
   'userAgent',
-  'url',
-  'href',
   'query',
   'queryString',
 ]
 
+function sanitizeString(value: string): string {
+  let sanitized = value
+  for (const pattern of Object.values(PII_PATTERNS)) {
+    sanitized = sanitized.replace(pattern, '[REDACTED]')
+  }
+  return sanitized
+}
+
+function sanitizeUrl(value: string): string {
+  try {
+    const isAbsolute = /^https?:\/\//i.test(value)
+    const url = new URL(value, 'http://localhost')
+    return isAbsolute ? `${url.origin}${url.pathname}` : url.pathname
+  } catch {
+    return '[REDACTED]'
+  }
+}
+
+function findErrorInContext(context?: LogContext): Error | undefined {
+  if (!context) return undefined
+  for (const value of Object.values(context)) {
+    if (value instanceof Error) {
+      return value
+    }
+  }
+  return undefined
+}
+
 /**
  * Centralized Logger Service
- * 
+ *
  * Provides structured logging with:
  * - Log level filtering
- * - PII sanitization
- * - Environment-aware behavior (console in dev, Sentry in prod)
- * - Context propagation
- * - Performance timing utilities
+ * - Recursive PII sanitization (objects, arrays, Error objects, URLs, and log messages)
+ * - Environment-aware behavior (console warn/error in production, full console in dev/test, Sentry in prod)
+ * - Safe concurrency-isolated performance timing utilities
  */
 class LoggerService {
   private config: LoggerConfig
-  private globalContext: LogContext = {}
   private timers: Map<string, number> = new Map()
+  private timerCounter = 0
 
   constructor(config?: Partial<LoggerConfig>) {
     const environment = env.NODE_ENV
-    
+
     this.config = {
       environment,
       enableConsole: environment === 'development' || environment === 'test',
@@ -87,20 +117,6 @@ class LoggerService {
       minLevel: environment === 'production' ? LogLevel.INFO : LogLevel.DEBUG,
       ...config,
     }
-  }
-
-  /**
-   * Set global context that will be included in all log entries
-   */
-  setContext(context: LogContext): void {
-    this.globalContext = { ...this.globalContext, ...context }
-  }
-
-  /**
-   * Clear global context
-   */
-  clearContext(): void {
-    this.globalContext = {}
   }
 
   /**
@@ -132,18 +148,22 @@ class LoggerService {
   }
 
   /**
-   * Start a performance timer
-   * Returns a function that when called, logs the elapsed time
+   * Start a performance timer.
+   * Uses a unique key per invocation so concurrent operations with the same label do not collide.
    */
   startTimer(label: string): () => void {
-    const startTime = Date.now()
-    this.timers.set(label, startTime)
+    const timerKey = `${label}:${++this.timerCounter}`
+    const startTime = performance.now()
+    this.timers.set(timerKey, startTime)
+    let ended = false
 
     return () => {
-      const endTime = Date.now()
-      const duration = endTime - startTime
+      if (ended) return
+      ended = true
+      const recordedStart = this.timers.get(timerKey) ?? startTime
+      this.timers.delete(timerKey)
+      const duration = Math.max(0, Math.round(performance.now() - recordedStart))
       this.logPerformance(label, duration)
-      this.timers.delete(label)
     }
   }
 
@@ -160,8 +180,7 @@ class LoggerService {
 
     if (duration > 1000) {
       this.warn(`Slow operation: ${operation}`, context)
-      // Send performance data to Sentry
-      this.sendPerformanceToSentry(operation, duration)
+      void this.sendPerformanceToSentry(operation, duration)
     } else {
       this.debug(`Performance: ${operation}`, context)
     }
@@ -176,10 +195,8 @@ class LoggerService {
     }
 
     try {
-      // Dynamically import Sentry to avoid issues in environments where it's not available
       const Sentry = await import('@sentry/nextjs')
-      
-      // Send performance transaction to Sentry
+
       Sentry.captureMessage(`Slow operation: ${operation}`, {
         level: 'warning',
         extra: {
@@ -196,7 +213,6 @@ class LoggerService {
       })
     } catch {
       // Silently fail if Sentry is not available
-      // This prevents errors in development or if Sentry is not configured
     }
   }
 
@@ -204,22 +220,24 @@ class LoggerService {
    * Core logging method
    */
   private log(level: LogLevel, message: string, context?: LogContext): void {
-    // Filter by log level
     if (level < this.config.minLevel) {
       return
     }
 
-    // Build log entry with structured metadata
+    const skipSentry = Boolean(context?.skipSentry)
+    const rawError = findErrorInContext(context)
     const logEntry = this.buildLogEntry(level, message, context)
 
-    // Output to console in development
-    if (this.config.enableConsole) {
+    const shouldLogConsole =
+      this.config.enableConsole ||
+      (this.config.environment === 'production' && level >= LogLevel.WARN)
+
+    if (shouldLogConsole) {
       this.logToConsole(level, logEntry)
     }
 
-    // Send to Sentry in production
-    if (this.config.enableSentry && level >= LogLevel.ERROR) {
-      this.logToSentry(level, logEntry)
+    if (this.config.enableSentry && level >= LogLevel.ERROR && !skipSentry) {
+      void this.logToSentry(level, logEntry, rawError)
     }
   }
 
@@ -231,61 +249,82 @@ class LoggerService {
     message: string,
     context?: LogContext
   ): Record<string, unknown> {
-    const mergedContext = { ...this.globalContext, ...context }
-    const sanitizedContext = this.sanitizePII(mergedContext)
+    const contextToSanitize: LogContext = context ? { ...context } : {}
+    delete contextToSanitize.skipSentry
+
+    const sanitizedContext = this.sanitizePII(contextToSanitize)
 
     return {
       timestamp: new Date().toISOString(),
       level: LogLevel[level],
-      message,
+      message: sanitizeString(message),
       environment: this.config.environment,
       context: sanitizedContext,
     }
   }
 
+  private sanitizeValue(value: unknown, seen: WeakSet<object>): unknown {
+    if (typeof value === 'string') {
+      return sanitizeString(value)
+    }
+
+    if (value instanceof Error) {
+      return {
+        name: value.name,
+        message: sanitizeString(value.message),
+        ...(value.stack ? { stack: sanitizeString(value.stack) } : {}),
+      }
+    }
+
+    if (Array.isArray(value)) {
+      return value.map((item) => this.sanitizeValue(item, seen))
+    }
+
+    if (value && typeof value === 'object') {
+      if (seen.has(value)) {
+        return '[CIRCULAR]'
+      }
+      return this.sanitizePII(value as LogContext, seen)
+    }
+
+    return value
+  }
+
   /**
    * Sanitize PII from context
    */
-  private sanitizePII(context: LogContext): LogContext {
+  private sanitizePII(
+    context: LogContext,
+    seen: WeakSet<object> = new WeakSet()
+  ): LogContext {
+    if (seen.has(context)) {
+      return {}
+    }
+    seen.add(context)
+
     const sanitized: LogContext = {}
 
     for (const [key, value] of Object.entries(context)) {
-      // Check if field name indicates PII
-      if (PII_FIELD_NAMES.some((piiField) => 
-        key.toLowerCase().includes(piiField.toLowerCase())
-      )) {
+      const lowerKey = key.toLowerCase()
+
+      if (PII_FIELD_NAMES.some((piiField) => lowerKey.includes(piiField.toLowerCase()))) {
         sanitized[key] = '[REDACTED]'
         continue
       }
 
-      // Sanitize string values
-      if (typeof value === 'string') {
-        if (key.toLowerCase().includes('url') || key.toLowerCase().includes('href')) {
-          sanitized[key] = sanitizeUrl(value)
-          continue
-        }
-
-        let sanitizedValue = value
-
-        // Apply PII patterns
-        for (const pattern of Object.values(PII_PATTERNS)) {
-          sanitizedValue = sanitizedValue.replace(pattern, '[REDACTED]')
-        }
-
-        sanitized[key] = sanitizedValue
-      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
-        // Recursively sanitize nested objects
-        sanitized[key] = this.sanitizePII(value as LogContext)
-      } else {
-        sanitized[key] = value
+      if (typeof value === 'string' && (lowerKey.includes('url') || lowerKey.includes('href'))) {
+        sanitized[key] = sanitizeUrl(value)
+        continue
       }
+
+      sanitized[key] = this.sanitizeValue(value, seen)
     }
 
     return sanitized
   }
 
   /**
-   * Log to console with colors
+   * Log to console using level-appropriate methods so production removeConsole retains warn/error
    */
   private logToConsole(level: LogLevel, logEntry: Record<string, unknown>): void {
     const colors = {
@@ -300,25 +339,32 @@ class LoggerService {
     const levelName = LogLevel[level]
     const timestamp = logEntry.timestamp
     const message = logEntry.message
+    const formatted = `${color}[${timestamp}] [${levelName}]${reset} ${message}`
 
-    console.log(
-      `${color}[${timestamp}] [${levelName}]${reset} ${message}`,
-      logEntry.context
-    )
+    if (level === LogLevel.ERROR) {
+      console.error(formatted, logEntry.context)
+    } else if (level === LogLevel.WARN) {
+      console.warn(formatted, logEntry.context)
+    } else {
+      console.log(formatted, logEntry.context)
+    }
   }
 
   /**
    * Log to Sentry
    */
-  private async logToSentry(level: LogLevel, logEntry: Record<string, unknown>): Promise<void> {
+  private async logToSentry(
+    level: LogLevel,
+    logEntry: Record<string, unknown>,
+    rawError?: Error
+  ): Promise<void> {
     try {
-      // Dynamically import Sentry to avoid issues in environments where it's not available
       const Sentry = await import('@sentry/nextjs')
-      
       const context = logEntry.context as Record<string, unknown> | undefined
-      
+
       if (level === LogLevel.ERROR) {
-        Sentry.captureException(new Error(logEntry.message as string), {
+        const errorToCapture = rawError ?? new Error(logEntry.message as string)
+        Sentry.captureException(errorToCapture, {
           level: 'error',
           extra: context || {},
           tags: {
@@ -336,22 +382,10 @@ class LoggerService {
       }
     } catch {
       // Silently fail if Sentry is not available
-      // This prevents errors in development or if Sentry is not configured
     }
   }
 }
 
-function sanitizeUrl(value: string): string {
-  try {
-    const url = new URL(value)
-    return `${url.origin}${url.pathname}`
-  } catch {
-    return '[REDACTED]'
-  }
-}
-
-// Export singleton instance
 export const logger = new LoggerService()
 
-// Export class for testing
 export { LoggerService }

@@ -31,7 +31,7 @@ export default function NotFound() {
                         </Button>
                     </Link>
 
-                    <Link href="/dergi/son-sayi">
+                    <Link href="/#magazines">
                         <Button size="lg" variant="outline" className="w-full sm:w-auto gap-2 border-2 hover:bg-gray-100 dark:hover:bg-gray-800">
                             <BookOpen className="w-5 h-5" />
                             Dergileri İncele

@@ -63,33 +63,6 @@ async function releaseSentinel(
  * 
  * @param enabled - Whether wake lock should be automatically requested
  * @returns Wake lock control methods and status
- * 
- * @example
- * ```tsx
- * function UploadComponent() {
- *   const [isUploading, setIsUploading] = useState(false)
- *   const { isActive, request, release } = useWakeLock(isUploading)
- *   
- *   const handleUpload = async () => {
- *     setIsUploading(true)
- *     await request() // Request wake lock
- *     
- *     try {
- *       // Perform upload...
- *     } finally {
- *       await release() // Release wake lock
- *       setIsUploading(false)
- *     }
- *   }
- *   
- *   return (
- *     <div>
- *       <button onClick={handleUpload}>Upload</button>
- *       {isActive && <div>Screen lock active</div>}
- *     </div>
- *   )
- * }
- * ```
  */
 export function useWakeLock(enabled: boolean = false): UseWakeLockReturn {
   const [isActive, setIsActive] = useState<boolean>(false)
@@ -173,10 +146,7 @@ export function useWakeLock(enabled: boolean = false): UseWakeLockReturn {
   }, [])
 
   /**
-   * Auto-request wake lock when enabled
-   * 
-   * Automatically requests wake lock when enabled prop becomes true,
-   * and releases it when enabled becomes false.
+   * Auto-request wake lock when enabled and re-acquire when tab becomes visible again
    */
   useEffect(() => {
     if (!enabled) {
@@ -186,8 +156,17 @@ export function useWakeLock(enabled: boolean = false): UseWakeLockReturn {
     let cancelled = false
     void acquireLock(() => cancelled)
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !cancelled) {
+        void acquireLock(() => cancelled)
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+
     return () => {
       cancelled = true
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
       const currentLock = wakeLockRef.current
       if (currentLock) {
         wakeLockRef.current = null

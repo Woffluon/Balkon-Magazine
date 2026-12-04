@@ -1,5 +1,6 @@
 import { ProcessingError } from '@/lib/errors'
 import { IMAGE_CONFIG, PDF_CONFIG } from '@/lib/constants/upload'
+import { ALLOWED_MIME_TYPES } from '@/lib/services/fileValidation'
 import type { IFileProcessor, ProcessOptions, ProcessResult } from './IFileProcessor'
 
 /**
@@ -17,7 +18,7 @@ export class ImageProcessor implements IFileProcessor {
    * @returns true if the file is an image
    */
   canProcess(file: File): boolean {
-    return file.type.startsWith('image/')
+    return ALLOWED_MIME_TYPES.IMAGE.some((type) => type === file.type)
   }
   
   /**
@@ -31,13 +32,14 @@ export class ImageProcessor implements IFileProcessor {
   async process(file: File, options?: ProcessOptions): Promise<ProcessResult> {
     const quality = options?.quality ?? IMAGE_CONFIG.WEBP_QUALITY
     const url = URL.createObjectURL(file)
+    let canvas: HTMLCanvasElement | null = null
     
     try {
       // Load image
       const img = await this.loadImage(url)
       
       // Create canvas with image dimensions
-      const canvas = document.createElement('canvas')
+      canvas = document.createElement('canvas')
       canvas.width = img.naturalWidth
       canvas.height = img.naturalHeight
       
@@ -87,6 +89,11 @@ export class ImageProcessor implements IFileProcessor {
         error
       )
     } finally {
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+        canvas = null
+      }
       // Clean up object URL
       URL.revokeObjectURL(url)
     }

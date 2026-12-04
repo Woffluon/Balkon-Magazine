@@ -1,10 +1,9 @@
-import { createServerClient, type CookieOptions } from '@supabase/ssr'
+import { createServerClient } from '@supabase/ssr'
 import { createClient as createSupabaseClient } from '@supabase/supabase-js'
 import { cookies } from 'next/headers'
 import { redirect } from 'next/navigation'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { env } from '@/lib/config/env'
-import { logger } from '@/lib/services/Logger'
 
 /**
  * Creates a simple Supabase client for public data access without cookies
@@ -32,37 +31,16 @@ export async function createClient(): Promise<SupabaseClient> {
     env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
     {
       cookies: {
-        get(name: string) {
-          return cookieStore.get(name)?.value
+        getAll() {
+          return cookieStore.getAll()
         },
-        set(name: string, value: string, options: CookieOptions) {
+        setAll(cookiesToSet) {
           try {
-            cookieStore.set({ name, value, ...options })
-          } catch (error) {
-            // Log cookie operation failures but don't throw (non-blocking)
-            logger.error('Cookie set operation failed', {
-              operation: 'cookie_set',
-              cookieName: name,
-              errorMessage: error instanceof Error ? error.message : String(error),
-              errorType: error instanceof Error ? error.constructor.name : typeof error,
-              component: 'supabase_server_client',
-              reason: 'read-only or restricted context',
+            cookiesToSet.forEach(({ name, value, options }) => {
+              cookieStore.set(name, value, options)
             })
-          }
-        },
-        remove(name: string, options: CookieOptions) {
-          try {
-            cookieStore.set({ name, value: '', ...options })
-          } catch (error) {
-            // Log cookie operation failures but don't throw (non-blocking)
-            logger.error('Cookie remove operation failed', {
-              operation: 'cookie_remove',
-              cookieName: name,
-              errorMessage: error instanceof Error ? error.message : String(error),
-              errorType: error instanceof Error ? error.constructor.name : typeof error,
-              component: 'supabase_server_client',
-              reason: 'read-only or restricted context',
-            })
+          } catch {
+            // Server Components cannot write cookies; Proxy handles session cookie refresh.
           }
         },
       },

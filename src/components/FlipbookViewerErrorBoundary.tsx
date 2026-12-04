@@ -1,6 +1,7 @@
 'use client'
 
 import React, { Component, ReactNode } from 'react'
+import Link from 'next/link'
 import { logger } from '@/lib/services/Logger'
 import { env } from '@/lib/config/env'
 
@@ -169,14 +170,13 @@ export class FlipbookViewerErrorBoundary extends Component<
               >
                 Sayfayı Yenile
               </button>
-              <button
-                type="button"
-                onClick={() => window.location.href = '/'}
+              <Link
+                href="/"
                 className="px-6 py-3 bg-white text-red-600 border border-red-300 rounded-lg font-medium hover:bg-red-50 transition-colors focus:outline-none focus:ring-2 focus:ring-red-500 focus:ring-offset-2 text-center"
                 aria-label="Dergi listesine dön"
               >
                 Dergi Listesine Dön
-              </button>
+              </Link>
             </div>
           </div>
         </div>

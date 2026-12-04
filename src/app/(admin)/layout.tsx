@@ -30,6 +30,7 @@ function AdminLoading() {
 /**
  * Layout for all `/admin*` routes providing isolated theme scope, shared shell,
  * and Suspense boundary without requiring `ReactQueryProvider`.
+ * Skips `AdminTourProvider` and `AdminShell` when unauthenticated (e.g. `/admin/login`).
  */
 export default async function AdminLayout({
   children,
@@ -38,11 +39,22 @@ export default async function AdminLayout({
 }) {
   const user = await getOptionalAuth().catch(() => null)
   const userEmail = user?.email ?? ''
+  const userId = user?.id ?? ''
+
+  if (!user) {
+    return (
+      <div className="admin-theme min-h-screen bg-background text-foreground antialiased">
+        <AdminThemeProvider>
+          <Suspense fallback={<AdminLoading />}>{children}</Suspense>
+        </AdminThemeProvider>
+      </div>
+    )
+  }
 
   return (
     <div className="admin-theme min-h-screen bg-background text-foreground antialiased">
       <AdminThemeProvider>
-        <AdminTourProvider userEmail={userEmail}>
+        <AdminTourProvider userId={userId}>
           <AdminShell userEmail={userEmail}>
             <Suspense fallback={<AdminLoading />}>
               {children}

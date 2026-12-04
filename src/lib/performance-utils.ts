@@ -72,6 +72,15 @@ export function useThrottleCallback<Args extends unknown[]>(
     savedCallback.current = callback
   }, [callback])
 
+  useEffect(() => {
+    return () => {
+      if (timeoutId.current) {
+        clearTimeout(timeoutId.current)
+        timeoutId.current = null
+      }
+    }
+  }, [])
+
   return useCallback(
     (...args: Args) => {
       const now = Date.now()
@@ -105,6 +114,9 @@ export function usePassiveEventListener(
   options?: Omit<AddEventListenerOptions, 'passive'>
 ) {
   const savedListener = useRef(listener)
+  const capture = options?.capture ?? false
+  const once = options?.once ?? false
+  const signal = options?.signal
 
   useEffect(() => {
     savedListener.current = listener
@@ -123,7 +135,9 @@ export function usePassiveEventListener(
     }
 
     const opts: AddEventListenerOptions = {
-      ...options,
+      capture,
+      once,
+      signal,
       passive: true,
     }
 
@@ -132,5 +146,5 @@ export function usePassiveEventListener(
     return () => {
       element.removeEventListener(type, eventListener, opts)
     }
-  }, [target, type, options])
+  }, [target, type, capture, once, signal])
 }

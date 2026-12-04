@@ -1,8 +1,9 @@
 /**
  * Rate Limiting Service
- * 
- * Provides in-memory rate limiting for login attempts and file uploads.
- * Implements time-window based rate limiting with automatic cleanup of expired entries.
+ *
+ * Provides in-memory rate limiting for login attempts, uploads, password changes,
+ * view tracking, and telemetry endpoints.
+ * Implements atomic check-and-consume, bounded store eviction, and automatic cleanup.
  */
 
 interface RateLimitConfig {
@@ -15,18 +16,21 @@ interface RateLimitEntry {
   resetTime: number // Unix timestamp
 }
 
-interface RateLimitStore {
-  [key: string]: RateLimitEntry
-}
+type RateLimitStore = Map<string, RateLimitEntry>
 
 /**
  * Rate limiter class that tracks attempts and enforces limits
  */
 export class RateLimiter {
-  private loginAttempts: RateLimitStore = {}
-  private uploadAttempts: RateLimitStore = {}
-  private passwordChangeAttempts: RateLimitStore = {}
-  private viewTrackingAttempts: RateLimitStore = {}
+  private readonly MAX_STORE_SIZE = 10_000
+
+  private loginAttempts: RateLimitStore = new Map()
+  private uploadAttempts: RateLimitStore = new Map()
+  private fileUploadAttempts: RateLimitStore = new Map()
+  private passwordChangeAttempts: RateLimitStore = new Map()
+  private viewTrackingAttempts: RateLimitStore = new Map()
+  private vitalsAttempts: RateLimitStore = new Map()
+  private engagementAttempts: RateLimitStore = new Map()
 
   // Configuration
   private readonly LOGIN_CONFIG: RateLimitConfig = {
@@ -39,6 +43,11 @@ export class RateLimiter {
     windowMs: 60 * 60 * 1000, // 1 hour
   }
 
+  private readonly FILE_UPLOAD_CONFIG: RateLimitConfig = {
+    maxAttempts: 1000,
+    windowMs: 60 * 60 * 1000, // 1 hour (supports full 500-page magazine uploads + retries)
+  }
+
   private readonly PASSWORD_CHANGE_CONFIG: RateLimitConfig = {
     maxAttempts: 5,
     windowMs: 15 * 60 * 1000, // 15 minutes
@@ -49,18 +58,74 @@ export class RateLimiter {
     windowMs: 5 * 60 * 1000, // 5 minutes
   }
 
+  private readonly VITALS_CONFIG: RateLimitConfig = {
+    maxAttempts: 60,
+    windowMs: 5 * 60 * 1000, // 5 minutes
+  }
+
+  private readonly ENGAGEMENT_CONFIG: RateLimitConfig = {
+    maxAttempts: 60,
+    windowMs: 5 * 60 * 1000, // 5 minutes
+  }
+
   // Cleanup interval (run every 5 minutes)
   private cleanupInterval: NodeJS.Timeout | null = null
 
   constructor() {
-    // Start automatic cleanup
     this.startCleanup()
   }
 
   /**
+   * Atomically check login rate limit and consume one attempt if allowed.
+   */
+  checkAndConsumeLogin(ip: string): boolean {
+    return this.checkAndConsume(ip, this.loginAttempts, this.LOGIN_CONFIG)
+  }
+
+  /**
+   * Atomically check magazine creation/upload limit and consume one attempt if allowed.
+   */
+  checkAndConsumeUpload(userId: string): boolean {
+    return this.checkAndConsume(userId, this.uploadAttempts, this.UPLOAD_CONFIG)
+  }
+
+  /**
+   * Atomically check individual file upload limit and consume one attempt if allowed.
+   */
+  checkAndConsumeFileUpload(userId: string): boolean {
+    return this.checkAndConsume(userId, this.fileUploadAttempts, this.FILE_UPLOAD_CONFIG)
+  }
+
+  /**
+   * Atomically check password change limit and consume one attempt if allowed.
+   */
+  checkAndConsumePasswordChange(userId: string): boolean {
+    return this.checkAndConsume(userId, this.passwordChangeAttempts, this.PASSWORD_CHANGE_CONFIG)
+  }
+
+  /**
+   * Atomically check view tracking limit and consume one attempt if allowed.
+   */
+  checkAndConsumeViewTracking(key: string): boolean {
+    return this.checkAndConsume(key, this.viewTrackingAttempts, this.VIEW_TRACKING_CONFIG)
+  }
+
+  /**
+   * Atomically check Web Vitals telemetry limit and consume one attempt if allowed.
+   */
+  checkAndConsumeVitals(key: string): boolean {
+    return this.checkAndConsume(key, this.vitalsAttempts, this.VITALS_CONFIG)
+  }
+
+  /**
+   * Atomically check page engagement telemetry limit and consume one attempt if allowed.
+   */
+  checkAndConsumeEngagement(key: string): boolean {
+    return this.checkAndConsume(key, this.engagementAttempts, this.ENGAGEMENT_CONFIG)
+  }
+
+  /**
    * Check if login attempts from an IP address have exceeded the limit
-   * @param ip - IP address to check
-   * @returns true if limit is not exceeded, false if limit exceeded
    */
   checkLoginLimit(ip: string): boolean {
     return this.checkLimit(ip, this.loginAttempts, this.LOGIN_CONFIG)
@@ -68,7 +133,6 @@ export class RateLimiter {
 
   /**
    * Record a failed login attempt for an IP address
-   * @param ip - IP address to record
    */
   recordLoginAttempt(ip: string): void {
     this.recordAttempt(ip, this.loginAttempts, this.LOGIN_CONFIG)
@@ -76,16 +140,13 @@ export class RateLimiter {
 
   /**
    * Reset login attempts for an IP address (e.g., after successful login)
-   * @param ip - IP address to reset
    */
   resetLoginAttempts(ip: string): void {
-    delete this.loginAttempts[ip]
+    this.loginAttempts.delete(ip)
   }
 
   /**
    * Check if upload attempts from a user have exceeded the limit
-   * @param userId - User ID to check
-   * @returns true if limit is not exceeded, false if limit exceeded
    */
   checkUploadLimit(userId: string): boolean {
     return this.checkLimit(userId, this.uploadAttempts, this.UPLOAD_CONFIG)
@@ -93,7 +154,6 @@ export class RateLimiter {
 
   /**
    * Record an upload attempt for a user
-   * @param userId - User ID to record
    */
   recordUploadAttempt(userId: string): void {
     this.recordAttempt(userId, this.uploadAttempts, this.UPLOAD_CONFIG)
@@ -101,10 +161,9 @@ export class RateLimiter {
 
   /**
    * Reset upload attempts for a user
-   * @param userId - User ID to reset
    */
   resetUploadAttempts(userId: string): void {
-    delete this.uploadAttempts[userId]
+    this.uploadAttempts.delete(userId)
   }
 
   checkPasswordChangeLimit(userId: string): boolean {
@@ -116,14 +175,11 @@ export class RateLimiter {
   }
 
   resetPasswordChangeAttempts(userId: string): void {
-    delete this.passwordChangeAttempts[userId]
+    this.passwordChangeAttempts.delete(userId)
   }
 
   getPasswordChangeResetTime(userId: string): number | null {
-    const entry = this.passwordChangeAttempts[userId]
-    if (!entry) return null
-    const remaining = entry.resetTime - Date.now()
-    return remaining > 0 ? remaining : null
+    return this.getResetTime(userId, this.passwordChangeAttempts)
   }
 
   checkViewTrackingLimit(key: string): boolean {
@@ -132,6 +188,53 @@ export class RateLimiter {
 
   recordViewTrackingAttempt(key: string): void {
     this.recordAttempt(key, this.viewTrackingAttempts, this.VIEW_TRACKING_CONFIG)
+  }
+
+  private evictIfNeeded(store: RateLimitStore, now: number): void {
+    if (store.size < this.MAX_STORE_SIZE) {
+      return
+    }
+
+    for (const [existingKey, existingEntry] of store) {
+      if (now >= existingEntry.resetTime) {
+        store.delete(existingKey)
+      }
+    }
+
+    while (store.size >= this.MAX_STORE_SIZE) {
+      const oldestKey = store.keys().next().value
+      if (oldestKey === undefined) break
+      store.delete(oldestKey)
+    }
+  }
+
+  /**
+   * Atomically check limit and consume an attempt if under limit
+   */
+  private checkAndConsume(
+    key: string,
+    store: RateLimitStore,
+    config: RateLimitConfig
+  ): boolean {
+    const now = Date.now()
+    const entry = store.get(key)
+
+    if (!entry || now >= entry.resetTime) {
+      store.delete(key)
+      this.evictIfNeeded(store, now)
+      store.set(key, {
+        attempts: 1,
+        resetTime: now + config.windowMs,
+      })
+      return true
+    }
+
+    if (entry.attempts >= config.maxAttempts) {
+      return false
+    }
+
+    entry.attempts++
+    return true
   }
 
   /**
@@ -143,20 +246,17 @@ export class RateLimiter {
     config: RateLimitConfig
   ): boolean {
     const now = Date.now()
-    const entry = store[key]
+    const entry = store.get(key)
 
-    // No entry exists, limit not exceeded
     if (!entry) {
       return true
     }
 
-    // Entry expired, remove it and allow
     if (now >= entry.resetTime) {
-      delete store[key]
+      store.delete(key)
       return true
     }
 
-    // Check if attempts exceed limit
     return entry.attempts < config.maxAttempts
   }
 
@@ -169,32 +269,41 @@ export class RateLimiter {
     config: RateLimitConfig
   ): void {
     const now = Date.now()
-    const entry = store[key]
+    const entry = store.get(key)
 
     if (!entry || now >= entry.resetTime) {
-      // Create new entry
-      store[key] = {
+      store.delete(key)
+      this.evictIfNeeded(store, now)
+      store.set(key, {
         attempts: 1,
         resetTime: now + config.windowMs,
-      }
+      })
     } else {
-      // Increment existing entry
       entry.attempts++
     }
+  }
+
+  private getResetTime(key: string, store: RateLimitStore): number | null {
+    const entry = store.get(key)
+    if (!entry) return null
+    const remaining = entry.resetTime - Date.now()
+    return remaining > 0 ? remaining : null
   }
 
   /**
    * Start automatic cleanup of expired entries
    */
   private startCleanup(): void {
-    // Run cleanup every 5 minutes
     this.cleanupInterval = setInterval(() => {
       this.cleanup()
     }, 5 * 60 * 1000)
 
-    // Ensure cleanup runs on process exit
+    if (typeof this.cleanupInterval.unref === 'function') {
+      this.cleanupInterval.unref()
+    }
+
     if (typeof process !== 'undefined') {
-      process.on('beforeExit', () => {
+      process.once('beforeExit', () => {
         this.stopCleanup()
       })
     }
@@ -211,34 +320,25 @@ export class RateLimiter {
   }
 
   /**
-   * Clean up expired entries from both stores
+   * Clean up expired entries from all stores
    */
   private cleanup(): void {
     const now = Date.now()
+    const stores = [
+      this.loginAttempts,
+      this.uploadAttempts,
+      this.fileUploadAttempts,
+      this.passwordChangeAttempts,
+      this.viewTrackingAttempts,
+      this.vitalsAttempts,
+      this.engagementAttempts,
+    ]
 
-    // Clean login attempts
-    for (const key in this.loginAttempts) {
-      if (now >= this.loginAttempts[key].resetTime) {
-        delete this.loginAttempts[key]
-      }
-    }
-
-    // Clean upload attempts
-    for (const key in this.uploadAttempts) {
-      if (now >= this.uploadAttempts[key].resetTime) {
-        delete this.uploadAttempts[key]
-      }
-    }
-
-    for (const key in this.passwordChangeAttempts) {
-      if (now >= this.passwordChangeAttempts[key].resetTime) {
-        delete this.passwordChangeAttempts[key]
-      }
-    }
-
-    for (const key in this.viewTrackingAttempts) {
-      if (now >= this.viewTrackingAttempts[key].resetTime) {
-        delete this.viewTrackingAttempts[key]
+    for (const store of stores) {
+      for (const [key, entry] of store) {
+        if (now >= entry.resetTime) {
+          store.delete(key)
+        }
       }
     }
   }
@@ -247,7 +347,7 @@ export class RateLimiter {
    * Get remaining attempts for a key (useful for debugging/testing)
    */
   getRemainingLoginAttempts(ip: string): number {
-    const entry = this.loginAttempts[ip]
+    const entry = this.loginAttempts.get(ip)
     if (!entry || Date.now() >= entry.resetTime) {
       return this.LOGIN_CONFIG.maxAttempts
     }
@@ -258,7 +358,7 @@ export class RateLimiter {
    * Get remaining upload attempts for a user (useful for debugging/testing)
    */
   getRemainingUploadAttempts(userId: string): number {
-    const entry = this.uploadAttempts[userId]
+    const entry = this.uploadAttempts.get(userId)
     if (!entry || Date.now() >= entry.resetTime) {
       return this.UPLOAD_CONFIG.maxAttempts
     }
@@ -269,20 +369,21 @@ export class RateLimiter {
    * Get time until reset for login attempts (in milliseconds)
    */
   getLoginResetTime(ip: string): number | null {
-    const entry = this.loginAttempts[ip]
-    if (!entry) return null
-    const remaining = entry.resetTime - Date.now()
-    return remaining > 0 ? remaining : null
+    return this.getResetTime(ip, this.loginAttempts)
   }
 
   /**
    * Get time until reset for upload attempts (in milliseconds)
    */
   getUploadResetTime(userId: string): number | null {
-    const entry = this.uploadAttempts[userId]
-    if (!entry) return null
-    const remaining = entry.resetTime - Date.now()
-    return remaining > 0 ? remaining : null
+    return this.getResetTime(userId, this.uploadAttempts)
+  }
+
+  /**
+   * Get time until reset for file upload attempts (in milliseconds)
+   */
+  getFileUploadResetTime(userId: string): number | null {
+    return this.getResetTime(userId, this.fileUploadAttempts)
   }
 }
 
